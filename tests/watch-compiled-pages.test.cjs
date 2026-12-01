@@ -42,7 +42,7 @@ test("watch rebuilds compiled Flight components inside dist without an asset fee
                 const body = chunks.map(file => fs.readFileSync(path.join(out, file), "utf8")).join("\n");
                 if (builds === 1) {
                     assert.match(body, /before-watch-update/);
-                    setTimeout(() => fs.writeFileSync(component, '"use client"; export default function Hero(){ return "after-watch-update"; }'), 250);
+                    setTimeout(() => fs.writeFileSync(component, '"use client"; export default function Hero(){ return "after-watch-update"; }'), 1000);
                 } else if (body.includes("after-watch-update")) {
                     clearTimeout(timer);
                     resolve();

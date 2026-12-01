@@ -627,7 +627,10 @@ async function createRouteRequestContext(
 async function wrapAuthModel(model: React.ReactNode, context: RouteContext, authResolver?: CreateNodeHandlerOptions["auth"]): Promise<React.ReactNode> {
   if (!authResolver || model === undefined) return model;
   const auth = await resolveAuthScope(authResolver);
-  return React.createElement(AuthProvider, { auth: auth!.snapshot(context.request.auth) }, model);
+  const snapshot = auth!.snapshot(context.request.auth);
+  const session = snapshot?.session;
+  const boundary = session ? JSON.stringify([session.issuer, session.subject, session.environment, session.scope]) : "anonymous";
+  return React.createElement(AuthProvider, { key: boundary, auth: snapshot }, model);
 }
 
 function stripBasePath(pathname: string, basePath: string) {
@@ -1271,12 +1274,16 @@ export function createNodeRequestHandler(options: CreateNodeHandlerOptions) {
       if (authClient) resolved.head.meta = [...(resolved.head.meta || []), { name: "webframez-auth", content: JSON.stringify(authClient) }];
       attachResolvedContextToCoreRequest(req, resolved.context);
 
+      const version2 = req.headers["x-webframez-rsc-version"] === "2";
       const payload: ClientNavigationPayload = {
         model: await wrapAuthModel(resolved.model, resolved.context, options.auth),
-        contextModel: await wrapAuthModel(resolved.contextModel, resolved.context, options.auth),
-        pageModel: resolved.pageModel,
         head: resolved.head,
+        ...(version2 ? { version: 2 as const, format: "model" as const } : {
+          contextModel: await wrapAuthModel(resolved.contextModel, resolved.context, options.auth),
+          pageModel: resolved.pageModel,
+        }),
       };
+      res.setHeader("Vary", "X-Webframez-RSC-Version");
       res.setHeader("X-Webframez-React-Build", manifestState.buildId);
       sendRSC(res, payload, {
         moduleMap: manifestState.moduleMap,
@@ -1374,6 +1381,7 @@ export function createNodeRequestHandler(options: CreateNodeHandlerOptions) {
     attachResolvedContextToCoreRequest(req, resolved.context);
 
     const initialPayload: ClientNavigationPayload = {
+      version: 2, format: "model",
       model: await wrapAuthModel(resolved.model, resolved.context, options.auth),
       head: resolved.head,
     };
@@ -1386,7 +1394,7 @@ export function createNodeRequestHandler(options: CreateNodeHandlerOptions) {
     await Promise.all(renderErrors);
     if (renderErrors.length) {
       resolved = await router.resolveError(resolved.context, 500, "Internal server error");
-      initialFlightData = await renderRSCToString({ model: resolved.model, head: resolved.head }, {
+      initialFlightData = await renderRSCToString({ version: 2, format: "model", model: resolved.model, head: resolved.head }, {
         moduleMap: manifestState.moduleMap,
         onError: error => { void reportRouteError(error, resolved.context, options.onError); },
       });

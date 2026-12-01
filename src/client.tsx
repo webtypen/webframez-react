@@ -1,5 +1,7 @@
+import { recoverClientChunk } from "./chunk-recovery";
+export { recoverClientChunk } from "./chunk-recovery";
 import { createAuthFetch, installAuthForms, type AuthClientOptions } from "@webtypen/webframez-core/auth-client";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useRef } from "react";
 import { hydrateRoot } from "react-dom/client";
 import { createFromFetch, createFromReadableStream } from "react-server-dom-webpack/client";
 import type { Root } from "react-dom/client";
@@ -607,6 +609,7 @@ function createInitialResponse(rscEndpoint: string) {
           credentials: "same-origin",
           headers: {
             Accept: "text/x-component",
+            "X-Webframez-RSC-Version": "2",
           },
         }
       )
@@ -614,7 +617,7 @@ function createInitialResponse(rscEndpoint: string) {
   );
 }
 
-function createApp(initialResponse: Promise<ClientNavigationPayload>, rscEndpoint: string) {
+function createApp(initialResponse: Promise<ClientNavigationPayload>, rscEndpoint: string, rootId: string) {
   return function App() {
     const initialPayload = React.use(initialResponse);
     const hasInitialSplitTree =
@@ -632,16 +635,20 @@ function createApp(initialResponse: Promise<ClientNavigationPayload>, rscEndpoin
     const [mounted, setMounted] = useState(false);
     const [renderSplitTree, setRenderSplitTree] = useState(hasInitialSplitTree);
 
-    async function fetchRoutePayload(url: URL) {
+    const navigationRequest = useRef<AbortController | null>(null);
+
+    async function fetchRoutePayload(url: URL, signal: AbortSignal) {
       const endpoint = resolveRscEndpoint(rscEndpoint);
       const requestPath = resolveRouteRequestPath(url.pathname);
       const fetchResponse = await fetch(
         `${endpoint}?path=${encodeURIComponent(requestPath)}&search=${encodeURIComponent(url.search)}`,
         {
+          signal,
           cache: "no-store",
           credentials: "same-origin",
           headers: {
             Accept: "text/x-component",
+            "X-Webframez-RSC-Version": "2",
           },
         }
       );
@@ -657,10 +664,14 @@ function createApp(initialResponse: Promise<ClientNavigationPayload>, rscEndpoin
     }
 
     async function navigate(url: URL, mode: "push" | "replace" | "none" = "push") {
+      navigationRequest.current?.abort();
+      const request = new AbortController();
+      navigationRequest.current = request;
       setPending(true);
 
       try {
-        const nextPayload = await fetchRoutePayload(url);
+        const nextPayload = await fetchRoutePayload(url, request.signal);
+        if (request.signal.aborted || navigationRequest.current !== request) return;
         applyHead(nextPayload.head);
         setHead(nextPayload.head);
         setTree(nextPayload.model);
@@ -677,37 +688,44 @@ function createApp(initialResponse: Promise<ClientNavigationPayload>, rscEndpoin
           scrollToTop();
         }
       } catch (error) {
+        if (request.signal.aborted || navigationRequest.current !== request) return;
+        setContextTree(undefined);
+        setPageTree(undefined);
+        setRenderSplitTree(false);
         console.error("[webframez-react] Failed to render route", error);
         fullReloadTo(url);
         setTree(<p>Failed to load route.</p>);
       } finally {
-        setPending(false);
+        if (navigationRequest.current === request) setPending(false);
       }
     }
 
     async function refreshContext() {
-      setPending(true);
-
-      try {
-        const nextPayload = await fetchRoutePayload(new URL(window.location.href));
-        applyHead(nextPayload.head);
-        setHead(nextPayload.head);
-        setTree(nextPayload.model);
-        setContextTree(nextPayload.contextModel);
-        setPageTree(nextPayload.pageModel);
-        setRenderSplitTree(false);
-
-      } catch (error) {
-        console.error("[webframez-react] Failed to refresh route context", error);
-        fullReloadTo(new URL(window.location.href));
-      } finally {
-        setPending(false);
-      }
+      await navigate(new URL(window.location.href), "none");
     }
 
     useEffect(() => {
       applyHead(head);
     }, [head]);
+
+    useEffect(() => {
+      const root = document.getElementById(rootId);
+      if (!root || !pending) return;
+      root.setAttribute("aria-busy", "true");
+      const blockStaleAction = (event: Event) => {
+        const target = event.target as Element | null;
+        if (event.type === "click" && target?.closest?.("a[href]")) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      };
+      root.addEventListener("click", blockStaleAction, true);
+      root.addEventListener("submit", blockStaleAction, true);
+      return () => {
+        root.removeAttribute("aria-busy");
+        root.removeEventListener("click", blockStaleAction, true);
+        root.removeEventListener("submit", blockStaleAction, true);
+      };
+    }, [pending]);
 
     useEffect(() => {
       setMounted(true);
@@ -720,6 +738,7 @@ function createApp(initialResponse: Promise<ClientNavigationPayload>, rscEndpoin
 
       return () => {
         window.removeEventListener("popstate", onPopState);
+        navigationRequest.current?.abort();
       };
     }, []);
 
@@ -774,6 +793,20 @@ function createApp(initialResponse: Promise<ClientNavigationPayload>, rscEndpoin
   };
 }
 
+class ClientRootBoundary extends React.Component<{ children: React.ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() { return { failed: true }; }
+
+  componentDidCatch(error: unknown) { recoverClientChunk(error); }
+
+  render() {
+    return this.state.failed
+      ? <p role="alert">The page could not be loaded. <button onClick={() => window.location.reload()}>Reload</button></p>
+      : this.props.children;
+  }
+}
+
 export function mountWebframezClient(options: ClientOptions = {}) {
   const rootId = options.rootId ?? "root";
   const rootEl = document.getElementById(rootId);
@@ -801,8 +834,8 @@ export function mountWebframezClient(options: ClientOptions = {}) {
 
     return payload;
   });
-  const App = createApp(initialResponse, rscEndpoint);
-  return hydrateRoot(rootEl, <App />);
+  const App = createApp(initialResponse, rscEndpoint, rootId);
+  return hydrateRoot(rootEl, <ClientRootBoundary><App /></ClientRootBoundary>);
 }
 
 export { useAuth } from "@webtypen/webframez-react/auth";

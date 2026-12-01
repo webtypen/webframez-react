@@ -13,10 +13,10 @@ const frameworkDistDir = path.resolve(__dirname, "..", "dist");
 const clientEntry = process.env.WEBFRAMEZ_REACT_CLIENT_ENTRY
   ? path.resolve(projectRoot, process.env.WEBFRAMEZ_REACT_CLIENT_ENTRY)
   : path.resolve(__dirname, "default-client.js");
-const pagesDir = process.env.WEBFRAMEZ_REACT_PAGES_DIR
+let pagesDir = process.env.WEBFRAMEZ_REACT_PAGES_DIR
   ? path.resolve(projectRoot, process.env.WEBFRAMEZ_REACT_PAGES_DIR)
   : path.resolve(projectRoot, "dist/pages");
-const distDir = process.env.WEBFRAMEZ_REACT_DIST_ROOT_DIR
+let distDir = process.env.WEBFRAMEZ_REACT_DIST_ROOT_DIR
   ? path.resolve(projectRoot, process.env.WEBFRAMEZ_REACT_DIST_ROOT_DIR)
   : path.resolve(projectRoot, "dist");
 const runtimePagesDir = process.env.WEBFRAMEZ_REACT_RUNTIME_PAGES_DIR
@@ -39,6 +39,9 @@ const frameworkCacheVersion = frameworkCacheFiles
 
 fs.mkdirSync(distDir, { recursive: true });
 fs.mkdirSync(pagesDir, { recursive: true });
+// Webpack resolves symlinks before matching Flight references (e.g. /var on macOS).
+pagesDir = fs.realpathSync(pagesDir);
+distDir = fs.realpathSync(distDir);
 
 function getCompilationChunkAssetsByName(compilation) {
   const assetsByName = new Map();
@@ -118,14 +121,12 @@ function normalizeManifestChunkFiles(manifest, assetsByName = getEmittedChunkAss
 
 class ClientManifestExportAliasesPlugin {
   apply(compiler) {
-    compiler.hooks.done.tap("ClientManifestExportAliasesPlugin", (stats) => {
-      const manifestPath = path.join(distDir, "react-client-manifest.json");
-      if (!fs.existsSync(manifestPath)) {
-        return;
-      }
-
-      const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf-8"));
-      const assetsByName = getCompilationChunkAssetsByName(stats && stats.compilation);
+    compiler.hooks.thisCompilation.tap("ClientManifestExportAliasesPlugin", compilation => {
+      compilation.hooks.processAssets.tap({ name: "ClientManifestExportAliasesPlugin", stage: compiler.webpack.Compilation.PROCESS_ASSETS_STAGE_REPORT + 1 }, () => {
+      const manifestAsset = compilation.getAsset("react-client-manifest.json");
+      if (!manifestAsset) return;
+      const manifest = JSON.parse(manifestAsset.source.source().toString());
+      const assetsByName = getCompilationChunkAssetsByName(compilation);
       let changed = false;
 
       for (const [key, value] of Object.entries(manifest)) {
@@ -240,8 +241,9 @@ class ClientManifestExportAliasesPlugin {
       }
 
       if (changed) {
-        fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+        compilation.updateAsset("react-client-manifest.json", new compiler.webpack.sources.RawSource(JSON.stringify(manifest, null, 2)));
       }
+      });
     });
   }
 }
@@ -269,6 +271,20 @@ class PrecompressedClientAssetsPlugin {
           }
         }));
       });
+    });
+  }
+}
+
+// Opt-in analysis stays outside the public asset directory and never includes sources.
+class ClientBundleStatsPlugin {
+  apply(compiler) {
+    compiler.hooks.done.tap("ClientBundleStatsPlugin", stats => {
+      const target = process.env.WEBFRAMEZ_REACT_STATS_FILE;
+      if (!target) return;
+      const filename = path.resolve(projectRoot, target);
+      if (filename === distDir || filename.startsWith(distDir + path.sep)) throw new Error("Bundle stats must be outside the public asset directory");
+      fs.mkdirSync(path.dirname(filename), { recursive: true });
+      fs.writeFileSync(filename, JSON.stringify(stats.toJson({ all: false, assets: true, chunks: true, chunkModules: true, modules: true, entrypoints: true, source: false }), null, 2));
     });
   }
 }
@@ -357,6 +373,7 @@ module.exports = {
       ],
     }),
     new ClientManifestExportAliasesPlugin(),
+    new ClientBundleStatsPlugin(),
     ...(mode === "production" ? [new PrecompressedClientAssetsPlugin()] : []),
   ],
 };

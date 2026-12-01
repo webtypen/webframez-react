@@ -605,3 +605,27 @@ uses Core's incremental, atomic compiler without booting application configurati
 The original tsconfig output path is retained. Watch commands, explicit TypeScript
 flags and older Core versions retain the existing tsc path. WSM supplies the cache
 location automatically; Force Clear removes the incremental state.
+
+
+### Website delivery protocol
+
+Clients negotiate navigation version 2 with `X-Webframez-RSC-Version: 2`.
+Version 2 and initial hydration contain `{version: 2, format: "model", model, head}`;
+legacy navigation keeps its original full and split trees. Refresh and context refresh
+use the same protocol. Auth scopes key their provider by issuer, subject, environment
+and scope; hosts with their own auth must key their layout by their verified boundary.
+
+Optional Client Components remain Flight references with hashed chunks. For production
+bundle analysis set `WEBFRAMEZ_REACT_STATS_FILE` to a file **outside** the public asset
+directory when running the normal client/routes build. Stats contain module names and
+sizes, never source text. Keep every chunk referenced by a released manifest available
+for that build; an in-flight client can still request an older hashed asset.
+
+`recoverClientChunk(error)` reloads once per build and URL when a chunk is unavailable.
+The root boundary supplies a retry view if recovery fails. Component-level boundaries
+can call the same helper. No response or customer props are stored by this helper.
+
+Run `npm test` and `npm run test:browser`. The browser test accepts
+`WEBFRAMEZ_BROWSER_DRIVER` (installed Puppeteer package) and
+`PUPPETEER_EXECUTABLE_PATH` (Chrome executable), and tests real SSR, hydration,
+persistent layouts, rapid navigation, errors, redirects and missing chunks.

@@ -95,7 +95,12 @@ export type ClientNavigationPayload = {
   head: HeadConfig;
   contextModel?: ReactNode;
   pageModel?: ReactNode;
-};
+} & ({ version?: undefined; format?: undefined } | {
+  version: 2;
+  format: "model";
+  contextModel?: never;
+  pageModel?: never;
+});
 
 export type HeadResolver<TContext = RouteContext> = (
   context: TContext
