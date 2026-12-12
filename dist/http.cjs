@@ -68,22 +68,43 @@ var import_react2 = __toESM(require("react"), 1);
 var import_auth = require("@webtypen/webframez-react/auth");
 var import_node_async_hooks = require("node:async_hooks");
 var import_node_fs2 = __toESM(require("node:fs"), 1);
-var import_node_path3 = __toESM(require("node:path"), 1);
+var import_node_path2 = __toESM(require("node:path"), 1);
 var import_node_url = require("node:url");
 var import_node_child_process = require("node:child_process");
 var import_node_zlib = require("node:zlib");
 var import_node_util = require("node:util");
+var import_node_events = require("node:events");
+
+// src/timing.ts
+async function measure(hook, phase, work) {
+  if (!hook)
+    return work();
+  const start = performance.now();
+  try {
+    return await work();
+  } finally {
+    try {
+      const notified = hook({ phase, durationMs: performance.now() - start });
+      if (notified)
+        void Promise.resolve(notified).catch(() => {
+        });
+    } catch {
+    }
+  }
+}
 
 // src/server.ts
-var import_node_path = __toESM(require("node:path"), 1);
+var import_node_buffer = require("node:buffer");
 var import_node_stream = require("node:stream");
-var import_node_module = require("node:module");
 var import_server = require("react-server-dom-webpack/server");
-var reactServerDomClientNode = __toESM(require("react-server-dom-webpack/client.node"), 1);
 function defaultOnError(err) {
   console.error("[webframez-react] RSC render error", err);
 }
 function createHTMLShell(options = {}) {
+  const { start, end } = createShellParts(options);
+  return start + (options.rootHtml ?? "") + end;
+}
+function createShellParts(options) {
   const {
     title = "RSC App",
     rscEndpoint = "/rsc",
@@ -93,7 +114,6 @@ function createHTMLShell(options = {}) {
     bodyClassName = "",
     bodyStartHtml = "",
     bodyEndHtml = "",
-    rootHtml = "",
     initialFlightData = "",
     basename = "",
     routeBasePath = "",
@@ -133,7 +153,7 @@ function createHTMLShell(options = {}) {
   connect();
 })();
 </script>` : "";
-  return `<!doctype html>
+  const start = `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8" />
@@ -143,7 +163,8 @@ function createHTMLShell(options = {}) {
   </head>
   <body${bodyClassName ? ` class="${bodyClassName.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}"` : ""}>
     ${bodyStartHtml}
-    <div id="root">${rootHtml}</div>
+    <div id="root">`;
+  const end = `</div>
     ${bodyEndHtml}
     <script>window.__RSC_ENDPOINT = "${rscEndpoint}";</script>
     <script>window.__RSC_BASENAME = "${basename}";</script>
@@ -154,27 +175,39 @@ function createHTMLShell(options = {}) {
     ${liveReloadScript}
   </body>
 </html>`;
+  return { start, end };
 }
-function renderRSCToString(payload, options = {}) {
-  const {
-    moduleMap = {},
-    onError = defaultOnError
-  } = options;
+function encodeInitialFlight(bytes) {
+  return (0, import_node_buffer.isUtf8)(bytes) ? bytes.toString("utf8") : "wfz:base64:" + bytes.toString("base64");
+}
+function renderFlight(payload, options = {}) {
+  const { moduleMap = {}, onError = defaultOnError, signal, onChunk } = options;
   return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
     const chunks = [];
-    const writable = new import_node_stream.Writable({
+    const output = new import_node_stream.Writable({
       write(chunk, _encoding, callback) {
-        const normalized = typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk);
-        chunks.push(normalized);
+        chunks.push(chunk);
+        onChunk?.(chunk);
         callback();
       }
     });
-    writable.on("finish", () => {
-      resolve(Buffer.concat(chunks).toString("utf8"));
+    const stream = (0, import_server.renderToPipeableStream)(payload, moduleMap, {
+      onError: (error) => {
+        if (!signal?.aborted)
+          onError(error);
+      }
     });
-    writable.on("error", reject);
-    const stream = (0, import_server.renderToPipeableStream)(payload, moduleMap, { onError });
-    stream.pipe(writable);
+    const abort = () => {
+      reject(signal?.reason);
+      stream.abort(signal?.reason);
+      output.destroy();
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    output.on("close", () => signal?.removeEventListener("abort", abort));
+    output.on("error", reject);
+    output.on("finish", () => resolve(Buffer.concat(chunks)));
+    stream.pipe(output);
   });
 }
 function sendRSC(res, model, options = {}) {
@@ -187,15 +220,24 @@ function sendRSC(res, model, options = {}) {
   res.statusCode = statusCode;
   res.setHeader("Content-Type", contentType);
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
-  const stream = (0, import_server.renderToPipeableStream)(model, moduleMap, { onError });
+  const stream = (0, import_server.renderToPipeableStream)(model, moduleMap, {
+    onError: (error) => {
+      if (!res.destroyed)
+        onError(error);
+    }
+  });
+  res.once("close", () => {
+    if (!res.writableFinished)
+      stream.abort();
+  });
   stream.pipe(res);
   return stream;
 }
 
 // src/file-router.tsx
 var import_node_fs = __toESM(require("node:fs"), 1);
-var import_node_module2 = __toESM(require("node:module"), 1);
-var import_node_path2 = __toESM(require("node:path"), 1);
+var import_node_module = __toESM(require("node:module"), 1);
+var import_node_path = __toESM(require("node:path"), 1);
 
 // src/head.ts
 var ABSOLUTE_ASSET_URL_PATTERN = /^(?:[a-zA-Z][a-zA-Z\d+\-.]*:|\/\/|#)/;
@@ -403,10 +445,10 @@ function walkFiles(dir) {
       continue;
     }
     for (const entry of import_node_fs.default.readdirSync(current, { withFileTypes: true })) {
-      const fullPath = import_node_path2.default.join(current, entry.name);
+      const fullPath = import_node_path.default.join(current, entry.name);
       if (entry.isDirectory()) {
         stack.push(fullPath);
-      } else if (entry.isFile()) {
+      } else if (entry.isFile() && entry.name === "index.js") {
         result.push(fullPath);
       }
     }
@@ -415,9 +457,16 @@ function walkFiles(dir) {
 }
 function readSearchParams(urlSearchParams) {
   const output = {};
-  for (const key of urlSearchParams.keys()) {
-    const values = urlSearchParams.getAll(key);
-    output[key] = values.length <= 1 ? values[0] ?? "" : values;
+  for (const [key, value] of urlSearchParams) {
+    if (!Object.hasOwn(output, key)) {
+      Object.defineProperty(output, key, { value, enumerable: true, writable: true, configurable: true });
+    } else {
+      const current = output[key];
+      if (Array.isArray(current))
+        current.push(value);
+      else
+        output[key] = [current, value];
+    }
   }
   return output;
 }
@@ -437,11 +486,11 @@ function installForcedPackageResolution() {
   if (forcedPackageResolutionInstalled) {
     return;
   }
-  const moduleWithPrivateResolver = import_node_module2.default;
+  const moduleWithPrivateResolver = import_node_module.default;
   const originalResolveFilename = moduleWithPrivateResolver._resolveFilename;
   const rootParent = {
     id: "__webframez_react_runtime__",
-    filename: import_node_path2.default.join(process.cwd(), "__webframez_react_runtime__.js"),
+    filename: import_node_path.default.join(process.cwd(), "__webframez_react_runtime__.js"),
     path: process.cwd(),
     paths: moduleWithPrivateResolver._nodeModulePaths(process.cwd())
   };
@@ -461,7 +510,7 @@ function toRouteEntry(pagesDir, filePath) {
   if (!normalized.endsWith("/index.js")) {
     return null;
   }
-  const relativeDir = import_node_path2.default.dirname(import_node_path2.default.relative(pagesDir, filePath)).replace(/\\/g, "/");
+  const relativeDir = import_node_path.default.dirname(import_node_path.default.relative(pagesDir, filePath)).replace(/\\/g, "/");
   const segments = relativeDir === "." ? [] : relativeDir.split("/").filter(Boolean);
   const staticCount = segments.filter((segment) => !segment.startsWith("[")).length;
   const catchAllCount = segments.filter(
@@ -474,8 +523,7 @@ function toRouteEntry(pagesDir, filePath) {
     catchAllCount
   };
 }
-function matchRoute(entry, pathname) {
-  const targetSegments = splitSegments(pathname);
+function matchRoute(entry, targetSegments) {
   const params = {};
   for (let index = 0; index < entry.segments.length; index += 1) {
     const routeSegment = entry.segments[index];
@@ -615,26 +663,40 @@ function renderHeadToString(head) {
   }
   return tags.join("\n");
 }
-function clearModuleCache(modulePath, rootDir, visited = /* @__PURE__ */ new Set()) {
-  const resolvedPath = require.resolve(modulePath);
-  if (visited.has(resolvedPath)) {
-    return;
+function createPageLoader(pagesDir) {
+  const parent = import_node_path.default.resolve(pagesDir, "__webframez_pages__.cjs");
+  const load = import_node_module.default.createRequire(parent);
+  const loaded = /* @__PURE__ */ new Map();
+  const files = /* @__PURE__ */ new Map();
+  const root = (import_node_fs.default.existsSync(pagesDir) ? import_node_fs.default.realpathSync(pagesDir) : import_node_path.default.resolve(pagesDir)) + import_node_path.default.sep;
+  function exists(filename) {
+    if (!files.has(filename))
+      files.set(filename, import_node_fs.default.existsSync(filename));
+    return files.get(filename);
   }
-  visited.add(resolvedPath);
-  const cachedModule = require.cache[resolvedPath];
-  if (!cachedModule) {
-    return;
+  function resolveModule(filename) {
+    if (!loaded.has(filename))
+      loaded.set(filename, load(import_node_path.default.resolve(filename)));
+    return loaded.get(filename);
   }
-  for (const child of cachedModule.children) {
-    if (child.id.startsWith(rootDir)) {
-      clearModuleCache(child.id, rootDir, visited);
+  function invalidate() {
+    const seen = /* @__PURE__ */ new Set();
+    function visit(entry) {
+      if (!entry || seen.has(entry) || !entry.filename.startsWith(root))
+        return;
+      seen.add(entry);
+      for (const child of entry.children)
+        visit(child);
+      if (load.cache[entry.filename] === entry)
+        delete load.cache[entry.filename];
     }
+    for (const filename of loaded.keys()) {
+      const relative = import_node_path.default.relative(pagesDir, filename);
+      visit(load.cache[import_node_path.default.join(root, relative)] ?? load.cache[import_node_path.default.resolve(filename)]);
+    }
+    loaded.clear();
   }
-  delete require.cache[resolvedPath];
-}
-function resolveModule(modulePath, rootDir) {
-  clearModuleCache(modulePath, rootDir);
-  return require(modulePath);
+  return { resolveModule, invalidate, exists };
 }
 async function resolveHead(candidate, context) {
   if (!candidate.Head) {
@@ -649,23 +711,14 @@ async function resolvePageData(candidate, context) {
   return candidate.Data(context);
 }
 function findBestMatch(entries, pathname) {
-  const matches = [];
+  const targetSegments = splitSegments(pathname);
   for (const entry of entries) {
-    const params = matchRoute(entry, pathname);
+    const params = matchRoute(entry, targetSegments);
     if (params) {
-      matches.push({ entry, params });
+      return { entry, params };
     }
   }
-  matches.sort((a, b) => {
-    if (b.entry.staticCount !== a.entry.staticCount) {
-      return b.entry.staticCount - a.entry.staticCount;
-    }
-    if (a.entry.catchAllCount !== b.entry.catchAllCount) {
-      return a.entry.catchAllCount - b.entry.catchAllCount;
-    }
-    return b.entry.segments.length - a.entry.segments.length;
-  });
-  return matches[0] ?? null;
+  return null;
 }
 function normalizeAbortStatus(value) {
   if (typeof value !== "number" || !Number.isFinite(value)) {
@@ -699,12 +752,21 @@ function createFileRouter(options) {
   installForcedPackageResolution();
   const pagesDir = options.pagesDir;
   const onData = options.onData;
-  const layoutPath = import_node_path2.default.join(pagesDir, "layout.js");
-  const errorPath = import_node_path2.default.join(pagesDir, "errors.js");
-  const middlewaresPath = import_node_path2.default.join(pagesDir, "middlewares.js");
-  function buildRouteEntries() {
+  const layoutPath = import_node_path.default.join(pagesDir, "layout.js");
+  const errorPath = import_node_path.default.join(pagesDir, "errors.js");
+  const middlewaresPath = import_node_path.default.join(pagesDir, "middlewares.js");
+  let loader = createPageLoader(pagesDir);
+  let routeIndex;
+  function buildRouteEntries(version) {
+    if (version !== void 0 && routeIndex?.version === version) {
+      return routeIndex.entries;
+    }
+    if (routeIndex) {
+      loader.invalidate();
+      loader = createPageLoader(pagesDir);
+    }
     const files = walkFiles(pagesDir);
-    return files.map((filePath) => toRouteEntry(pagesDir, filePath)).filter((entry) => entry !== null).sort((a, b) => {
+    const entries = files.map((filePath) => toRouteEntry(pagesDir, filePath)).filter((entry) => entry !== null).sort((a, b) => {
       if (b.staticCount !== a.staticCount) {
         return b.staticCount - a.staticCount;
       }
@@ -713,6 +775,8 @@ function createFileRouter(options) {
       }
       return b.segments.length - a.segments.length;
     });
+    routeIndex = { version, entries };
+    return entries;
   }
   async function renderError(context, statusCode, message, payload) {
     const errorProps = {
@@ -721,8 +785,8 @@ function createFileRouter(options) {
       message,
       payload
     };
-    const layoutModule = import_node_fs.default.existsSync(layoutPath) ? resolveModule(layoutPath, pagesDir) : null;
-    if (!import_node_fs.default.existsSync(errorPath)) {
+    const layoutModule = loader.exists(layoutPath) ? loader.resolveModule(layoutPath) : null;
+    if (!loader.exists(errorPath)) {
       const fallback = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("main", { style: { fontFamily: "system-ui, sans-serif", padding: 24 }, children: [
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h1", { children: statusCode }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { children: message })
@@ -736,7 +800,7 @@ function createFileRouter(options) {
         context: errorProps
       };
     }
-    const errorModule = resolveModule(errorPath, pagesDir);
+    const errorModule = loader.resolveModule(errorPath);
     const errorNode = await errorModule.default(errorProps);
     const layoutHead = layoutModule ? await resolveHead(layoutModule, context) : void 0;
     const errorHead = await resolveHead(errorModule, errorProps);
@@ -780,7 +844,7 @@ function createFileRouter(options) {
   async function resolveMiddlewares(config, context) {
     const middlewareNames = normalizeMiddlewareNames(config);
     const requiresNamedMiddleware = middlewareNames.length > 0;
-    if (!import_node_fs.default.existsSync(middlewaresPath)) {
+    if (!loader.exists(middlewaresPath)) {
       if (!requiresNamedMiddleware) {
         return context;
       }
@@ -789,9 +853,8 @@ function createFileRouter(options) {
         message: `Invalid middleware '${middlewareNames[0]}'`
       });
     }
-    const middlewareModule = resolveModule(
-      middlewaresPath,
-      pagesDir
+    const middlewareModule = loader.resolveModule(
+      middlewaresPath
     );
     const registry = middlewareModule.middlewares;
     if (!registry) {
@@ -816,6 +879,7 @@ function createFileRouter(options) {
           message: `Invalid middleware '${middlewareName}'`
         });
       }
+      nextContext.request.signal?.throwIfAborted();
       const middlewareData = await middleware(nextContext);
       nextContext = {
         ...nextContext,
@@ -843,9 +907,11 @@ function createFileRouter(options) {
     };
     let activeContext = contextBase;
     try {
-      const entries = buildRouteEntries();
+      const entries = buildRouteEntries(input.routeVersion);
       const match = findBestMatch(entries, pathname);
       if (!match) {
+        if (input.prefetch)
+          return { statusCode: 204, model: null, head: {}, context: contextBase };
         return renderError(contextBase, 404, "Page not found");
       }
       const context = {
@@ -853,11 +919,16 @@ function createFileRouter(options) {
         params: match.params
       };
       activeContext = context;
-      const pageModule = resolveModule(match.entry.filePath, pagesDir);
-      const layoutModule = import_node_fs.default.existsSync(layoutPath) ? resolveModule(layoutPath, pagesDir) : null;
-      const middlewareContext = await resolveMiddlewares(pageModule.middlewares, context);
+      const pageModule = loader.resolveModule(match.entry.filePath);
+      if (input.prefetch && pageModule.prefetch !== true) {
+        return { statusCode: 204, model: null, head: {}, context };
+      }
+      const layoutModule = loader.exists(layoutPath) ? loader.resolveModule(layoutPath) : null;
+      const middlewareContext = await measure(options.onTiming, "middleware", () => resolveMiddlewares(pageModule.middlewares, context));
       activeContext = middlewareContext;
-      const pageData = await resolvePageData(pageModule, middlewareContext);
+      context.request.signal?.throwIfAborted();
+      const pageData = await measure(options.onTiming, "data", () => resolvePageData(pageModule, middlewareContext));
+      context.request.signal?.throwIfAborted();
       const pageContext = {
         ...middlewareContext,
         data: mergeRouteData(middlewareContext.data, pageData)
@@ -869,7 +940,9 @@ function createFileRouter(options) {
         data: mergeRouteData(pageContext.data, onDataResult)
       };
       activeContext = eventContext;
+      context.request.signal?.throwIfAborted();
       const pageNode = await pageModule.default(eventContext);
+      context.request.signal?.throwIfAborted();
       const layoutHead = layoutModule ? await resolveHead(layoutModule, eventContext) : void 0;
       const pageHead = await resolveHead(pageModule, eventContext);
       const layoutNode = layoutModule ? await layoutModule.default(eventContext) : null;
@@ -884,6 +957,7 @@ function createFileRouter(options) {
         context: eventContext
       };
     } catch (error) {
+      activeContext.request.signal?.throwIfAborted();
       if (isRouteAbort(error)) {
         return renderError(activeContext, error.statusCode, error.message, error.payload);
       }
@@ -941,7 +1015,7 @@ function createInitialHtmlErrorMarkup(message) {
 }
 function createClientAssetVersion(distRootDir) {
   try {
-    const stat = import_node_fs2.default.statSync(import_node_path3.default.join(distRootDir, "client.js"));
+    const stat = import_node_fs2.default.statSync(import_node_path2.default.join(distRootDir, "client.js"));
     return `${Math.floor(stat.mtimeMs)}-${stat.size}`;
   } catch {
     return "";
@@ -964,13 +1038,13 @@ function appendAssetVersion(url, version) {
   return `${url}${separator}v=${encodeURIComponent(version)}`;
 }
 function isWithinDirectory(filePath, directory) {
-  return filePath === directory || filePath.startsWith(`${directory}${import_node_path3.default.sep}`);
+  return filePath === directory || filePath.startsWith(`${directory}${import_node_path2.default.sep}`);
 }
 function isCompressibleAsset(ext) {
   return [".js", ".mjs", ".json", ".css", ".svg", ".txt", ".html"].includes(ext);
 }
 function isHashedAssetPath(filePath) {
-  return /-[a-f0-9]{12,}\.[cm]?js$/i.test(import_node_path3.default.basename(filePath));
+  return /-[a-f0-9]{12,}\.[cm]?js$/i.test(import_node_path2.default.basename(filePath));
 }
 function setAssetContentType(res, ext) {
   if (ext === ".js" || ext === ".mjs") {
@@ -1025,7 +1099,7 @@ var INITIAL_HTML_WORKER_SCRIPT = `
 const fs = require("node:fs");
 const path = require("node:path");
 const Module = require("node:module");
-const { Readable, Writable } = require("node:stream");
+const { Readable, Writable, PassThrough } = require("node:stream");
 const reactServerDomClientNode = require("react-server-dom-webpack/client.node");
 
 const originalResolveFilename = Module._resolveFilename;
@@ -1153,131 +1227,88 @@ globalThis.__webpack_require__ = function __webframezNodeRequire(id) {
   return require(id);
 };
 
-function renderHtml(model) {
+const jobs = new Map();
+let manifest;
+const routingContext = globalThis.__WEBFRAMEZ_ROUTING_CONTEXT__ ??=
+  new (require("node:async_hooks").AsyncLocalStorage)();
+
+function renderHtml(model, job) {
   return new Promise((resolve, reject) => {
-    let didError = false;
     const chunks = [];
-    const writable = new Writable({
-      write(chunk, _encoding, callback) {
-        const normalized =
-          typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk);
-        chunks.push(normalized);
-        callback();
+    const output = new Writable({
+      write(chunk, encoding, done) {
+        if (!job.streaming) {
+          chunks.push(chunk);
+          done();
+          return;
+        }
+        // Only one unacknowledged HTML chunk per job, even for slow clients.
+        job.ack = done;
+        process.send({ id: job.id, chunk }, error => {
+          if (error) output.destroy(error);
+        });
       }
     });
-
-    writable.on("finish", () => {
-      if (didError) {
-        reject(new Error("Initial HTML stream finished after a render error."));
-        return;
-      }
-
-      resolve(Buffer.concat(chunks).toString("utf8"));
-    });
-    writable.on("error", reject);
-
-    const stream = reactDomServer.renderToPipeableStream(model, {
-      onAllReady() {
-        stream.pipe(writable);
-      },
-      onError(error) {
-        didError = true;
-        reject(error);
-      }
+    job.output = output;
+    output.on("finish", () => resolve(job.streaming ? "" : Buffer.concat(chunks).toString("utf8")));
+    output.on("error", reject);
+    const pipe = () => job.stream.pipe(output);
+    job.stream = reactDomServer.renderToPipeableStream(model, {
+      onShellReady: job.streaming ? pipe : undefined,
+      onAllReady: job.streaming ? undefined : pipe,
+      onShellError: reject,
+      onError: reject
     });
   });
 }
 
-function createReadableStreamFromString(value) {
-  const encoder = new TextEncoder();
-
-  return new ReadableStream({
-    start(controller) {
-      controller.enqueue(encoder.encode(value));
-      controller.close();
-    }
-  });
+async function render(job, moduleMap) {
+  const consumer = { moduleMap, serverModuleMap: null, moduleLoading: null };
+  const payload = typeof reactServerDomClientNode.createFromNodeStream === "function"
+    ? await reactServerDomClientNode.createFromNodeStream(job.input, consumer)
+    : await reactServerDomClientNode.createFromReadableStream(Readable.toWeb(job.input), { serverConsumerManifest: consumer });
+  if (!jobs.has(job.id)) return;
+  const model = payload && typeof payload === "object" && "model" in payload ? payload.model : payload;
+  const basename = typeof payload?.head?.basename === "string" ? payload.head.basename : "";
+  // The client reserves slot 1 for the loader. Match that shape for useId.
+  return routingContext.run(basename, () => renderHtml(React.createElement(React.Fragment, null, null, model), job));
 }
 
-async function decodeFlightPayloadFromString(flightData, moduleMap) {
-  const serverConsumerManifest = {
-    moduleMap: moduleMap || {},
-    serverModuleMap: null,
-    moduleLoading: null
-  };
-
-  if (typeof reactServerDomClientNode.createFromNodeStream === "function") {
-    return await reactServerDomClientNode.createFromNodeStream(
-      Readable.from([Buffer.from(flightData)]),
-      serverConsumerManifest
-    );
+function finish(job, reply) {
+  if (!jobs.delete(job.id)) return;
+  if (!reply?.ok) {
+    job.input.destroy();
+    job.stream?.abort();
+    job.output?.destroy();
+    job.ack?.();
   }
-
-  if (typeof reactServerDomClientNode.createFromReadableStream === "function") {
-    return await reactServerDomClientNode.createFromReadableStream(
-      createReadableStreamFromString(flightData),
-      { serverConsumerManifest }
-    );
-  }
-
-  throw new Error(
-    "react-server-dom-webpack/client.node does not provide createFromNodeStream or createFromReadableStream."
-  );
+  if (reply && process.connected) process.send({ id: job.id, ...reply });
 }
 
-async function renderHtmlFromFlightData(flightData, moduleMap) {
-  const payload = await decodeFlightPayloadFromString(flightData, moduleMap);
-
-  const model =
-    payload && typeof payload === "object" && "model" in payload
-      ? payload.model
-      : payload;
-
-  const basename =
-    payload &&
-    typeof payload === "object" &&
-    payload.head &&
-    typeof payload.head.basename === "string"
-      ? payload.head.basename
-      : "";
-
-  const routingContext = globalThis.__WEBFRAMEZ_ROUTING_CONTEXT__ ??=
-    new (require("node:async_hooks").AsyncLocalStorage)();
-  return routingContext.run(basename, async () => {
-    const previousBasename = globalThis.__RSC_BASENAME;
-    globalThis.__RSC_BASENAME = basename;
-    try {
-      // Match the client fragment: the loader occupies slot 1 even before mounting.
-      // Keeping the model in slot 2 preserves React useId across SSR and hydration.
-      return await renderHtml(React.createElement(React.Fragment, null, null, model));
-    } finally {
-      globalThis.__RSC_BASENAME = previousBasename;
+process.on("message", message => {
+  const { id, type } = message;
+  if (type !== "render-flight") {
+    const job = jobs.get(id);
+    if (!job) return;
+    if (type === "cancel") finish(job);
+    if (type === "flight-chunk") job.input.write(message.chunk);
+    if (type === "flight-end") job.input.end();
+    if (type === "ack") {
+      const ack = job.ack;
+      job.ack = undefined;
+      ack?.();
     }
-  });
-}
-
-process.on("message", async (message) => {
-  if (!message || message.type !== "render-flight") {
     return;
   }
 
-  try {
-    const html = await renderHtmlFromFlightData(
-      message.payload.flightData || "",
-      message.payload.moduleMap || {},
-    );
-
-    if (typeof process.send === "function") {
-      process.send({ id: message.id, ok: true, html });
-    }
-  } catch (error) {
-    const formatted = error && (error.stack || String(error))
-      ? (error.stack || String(error))
-      : "Unknown SSR worker error";
-    if (typeof process.send === "function") {
-      process.send({ id: message.id, ok: false, error: formatted });
-    }
-  }
+  const { moduleMap, flightData } = message.payload;
+  if (moduleMap) manifest = moduleMap;
+  const job = { id, streaming: flightData === undefined, input: flightData === undefined ? new PassThrough() : Readable.from([flightData]) };
+  jobs.set(id, job);
+  render(job, manifest).then(
+    html => finish(job, { ok: true, html }),
+    error => finish(job, { ok: false, error: error?.stack || String(error) }),
+  );
 });
 `;
 function normalizeBasePath(basePath) {
@@ -1340,7 +1371,7 @@ async function resolveAuthScope(resolver) {
   }
   return typeof resolver === "function" ? resolver() : resolver;
 }
-async function createRouteRequestContext(req, pathname, originalPathname, authResolver, response) {
+async function createRouteRequestContext(req, pathname, originalPathname, authResolver, response, signal) {
   const context = {
     host: getRequestHost(req),
     pathname,
@@ -1358,7 +1389,22 @@ async function createRouteRequestContext(req, pathname, originalPathname, authRe
     const { Response } = await import("@webtypen/webframez-core");
     await auth.resolve(request, response ? new Response().setServerResponse(response) : void 0);
   }
+  signal?.throwIfAborted();
+  const values = /* @__PURE__ */ new Map();
+  function memo(key, load) {
+    signal?.throwIfAborted();
+    if (typeof request?.memo === "function")
+      return request.memo(key, load);
+    if (!values.has(key)) {
+      const result = Promise.resolve().then(load);
+      values.set(key, result);
+      result.catch(() => values.delete(key));
+    }
+    return values.get(key);
+  }
   Object.defineProperties(context, {
+    signal: { value: signal, enumerable: false },
+    memo: { value: memo, enumerable: false },
     req: { value: request, enumerable: false },
     auth: { get: () => request?.auth ?? null, enumerable: false }
   });
@@ -1373,7 +1419,7 @@ async function wrapAuthModel(model, context, authResolver) {
   const snapshot = auth.snapshot(context.request.auth);
   const session = snapshot?.session;
   const boundary = session ? JSON.stringify([session.issuer, session.subject, session.environment, session.scope]) : "anonymous";
-  return import_react2.default.createElement(import_auth.AuthProvider, { key: boundary, auth: snapshot }, model);
+  return import_react2.default.createElement(import_auth.AuthProvider, { key: boundary, auth: snapshot, children: model });
 }
 function stripBasePath(pathname, basePath) {
   if (!basePath) {
@@ -1413,113 +1459,181 @@ function joinRuntimeAssetPath(basePath, pathname) {
   return joinRuntimeBasePath(normalizedBasePath, normalizedPath);
 }
 function sanitizeInitialHtmlWorkerNodeOptions(rawNodeOptions) {
-  if (!rawNodeOptions || rawNodeOptions.trim() === "") {
-    return "";
+  const tokens = rawNodeOptions?.match(/(?:[^\s"]|"(?:\\.|[^"\\])*")+/g) ?? [];
+  const kept = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const option = /^(--conditions|-C|--require|-r)(?:=(.*))?$/.exec(tokens[index].replaceAll('"', ""));
+    if (option) {
+      const [, flag, inlineValue] = option;
+      const value = inlineValue ?? tokens[index + 1]?.replaceAll('"', "");
+      const serverOnly = flag === "--conditions" || flag === "-C" ? value === "react-server" : /(?:^|[\\/])webframez-react[\\/]register(?:\.cjs)?$/.test(value ?? "");
+      if (serverOnly) {
+        if (inlineValue === void 0)
+          index += 1;
+        continue;
+      }
+    }
+    kept.push(tokens[index]);
   }
-  return rawNodeOptions.replace(/(^|\s)--conditions\s+react-server(?=\s|$)/g, " ").replace(/(^|\s)-r\s+(\S*webframez-react\/register)(?=\s|$)/g, " ").replace(/\s+/g, " ").trim();
+  return kept.join(" ");
 }
-function createInitialHtmlWorker(_pagesDir) {
-  let child = null;
-  let nextRequestId = 1;
-  let stderrBuffer = "";
+function createInitialHtmlWorker(version) {
+  const child = (0, import_node_child_process.spawn)(process.execPath, ["-e", INITIAL_HTML_WORKER_SCRIPT], {
+    cwd: process.cwd(),
+    env: { ...process.env, NODE_OPTIONS: sanitizeInitialHtmlWorkerNodeOptions(process.env.NODE_OPTIONS) },
+    stdio: ["ignore", "ignore", "pipe", "ipc"],
+    serialization: "advanced"
+  });
+  let nextId = 0;
+  let draining = false;
+  let closed = false;
+  let stderr = "";
   const pending = /* @__PURE__ */ new Map();
-  const rejectPending = (error) => {
-    for (const entry of pending.values()) {
-      clearTimeout(entry.timeout);
-      entry.reject(error);
-    }
-    pending.clear();
-  };
-  const stopWorker = () => {
-    if (!child) {
+  function close(error) {
+    if (closed)
       return;
-    }
-    child.removeAllListeners();
-    if (!child.killed) {
+    closed = true;
+    for (const job of pending.values())
+      job.finish(error);
+    if (!child.killed && child.exitCode === null)
       child.kill();
-    }
-    child = null;
-  };
-  const startWorker = () => {
-    if (child && child.connected && !child.killed) {
-      return child;
-    }
-    stderrBuffer = "";
-    child = (0, import_node_child_process.spawn)(process.execPath, ["-e", INITIAL_HTML_WORKER_SCRIPT], {
-      cwd: process.cwd(),
-      env: {
-        ...process.env,
-        NODE_OPTIONS: sanitizeInitialHtmlWorkerNodeOptions(process.env.NODE_OPTIONS)
-      },
-      stdio: ["ignore", "ignore", "pipe", "ipc"]
-    });
-    child.on("message", (message) => {
-      if (!message || typeof message.id !== "number") {
-        return;
-      }
-      const entry = pending.get(message.id);
-      if (!entry) {
-        return;
-      }
-      pending.delete(message.id);
-      clearTimeout(entry.timeout);
-      if (message.ok) {
-        entry.resolve(message.html);
-        return;
-      }
-      entry.reject(new Error(message.error));
-    });
-    child.stderr?.on("data", (chunk) => {
-      stderrBuffer = `${stderrBuffer}${chunk.toString("utf8")}`.slice(-8192);
-    });
-    child.on("exit", (code, signal) => {
-      const suffix = stderrBuffer.trim() !== "" ? `
-${stderrBuffer.trim()}` : "";
-      rejectPending(
-        new Error(
-          `[webframez-react] Initial HTML worker exited (${signal ?? code ?? "unknown"})${suffix}`
-        )
-      );
-      child = null;
-    });
-    child.on("error", (error) => {
-      rejectPending(error instanceof Error ? error : new Error(String(error)));
-      child = null;
-    });
-    return child;
-  };
-  return {
-    renderFromFlightData(payload) {
-      const activeChild = startWorker();
-      const requestId = nextRequestId++;
-      return new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => {
-          rejectPending(new Error("[webframez-react] Initial HTML worker timed out"));
-          stopWorker();
-        }, 1e4);
-        pending.set(requestId, { resolve, reject, timeout });
-        const request = {
-          id: requestId,
-          type: "render-flight",
-          payload
-        };
-        activeChild.send(request, (error) => {
-          if (!error) {
-            return;
-          }
-          const entry = pending.get(requestId);
-          if (!entry) {
-            return;
-          }
-          pending.delete(requestId);
-          clearTimeout(entry.timeout);
-          entry.reject(error instanceof Error ? error : new Error(String(error)));
-        });
+  }
+  function send(message) {
+    if (closed)
+      return;
+    try {
+      child.send(message, (error) => {
+        if (error)
+          close(new WorkerDisconnected(error.message));
       });
+    } catch (error) {
+      close(new WorkerDisconnected(String(error)));
+    }
+  }
+  child.stderr?.on("data", (chunk) => {
+    stderr = (stderr + chunk.toString("utf8")).slice(-8192);
+  });
+  child.on("error", (error) => close(new WorkerDisconnected(error.message)));
+  child.on("exit", (code, signal) => close(new WorkerDisconnected("HTML worker exited (" + (signal ?? code) + ") " + stderr)));
+  child.on("disconnect", () => close(new WorkerDisconnected("HTML worker disconnected")));
+  child.on("message", (message) => {
+    const job = pending.get(message.id);
+    if (!job)
+      return;
+    if ("chunk" in message) {
+      job.write(message.chunk).then(() => {
+        if (pending.has(message.id))
+          send({ id: message.id, type: "ack" });
+      }, (error) => job.finish(error));
+    } else if (message.ok) {
+      job.finish(void 0, message.html);
+    } else {
+      job.finish(new Error(message.error));
+    }
+  });
+  function render(payload, produce) {
+    const id = ++nextId;
+    const { signal, onChunk, flightData } = payload;
+    const cancel = () => pending.get(id)?.finish(signal?.reason ?? new Error("Render cancelled"));
+    const result = new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        pending.get(id)?.finish(new Error("Initial HTML worker timed out"));
+        retire();
+      }, 1e4);
+      function finish(error, html) {
+        if (!pending.delete(id))
+          return;
+        clearTimeout(timeout);
+        signal?.removeEventListener("abort", cancel);
+        if (error) {
+          send({ type: "cancel", id });
+          reject(error);
+        } else {
+          resolve(html ?? "");
+        }
+        if (draining && !pending.size)
+          close(new Error("HTML worker retired"));
+      }
+      pending.set(id, { finish, write: onChunk });
+      signal?.addEventListener("abort", cancel, { once: true });
+      send({ id, type: "render-flight", payload: { flightData, moduleMap: id === 1 ? payload.moduleMap : void 0 } });
+    });
+    if (!produce)
+      return result;
+    const input = produce((chunk) => {
+      if (pending.has(id))
+        send({ type: "flight-chunk", id, chunk });
+    }).then(() => {
+      if (pending.has(id))
+        send({ type: "flight-end", id });
+    }, (error) => pending.get(id)?.finish(error));
+    return Promise.all([result, input]).then(([html]) => html);
+  }
+  function retire() {
+    draining = true;
+    if (!pending.size)
+      close(new Error("HTML worker retired"));
+  }
+  return {
+    version,
+    render,
+    retire,
+    close,
+    get available() {
+      return !closed && !draining;
+    },
+    get active() {
+      return pending.size;
+    }
+  };
+}
+var WorkerDisconnected = class extends Error {
+};
+function createHtmlPool(size = 1) {
+  if (!Number.isInteger(size) || size < 1 || size > 32) {
+    throw new RangeError("ssrWorkers must be an integer from 1 to 32");
+  }
+  const workers = /* @__PURE__ */ new Set();
+  let disposed = false;
+  function acquire(version) {
+    if (disposed)
+      throw new Error("HTML renderer disposed");
+    let best;
+    let count = 0;
+    for (const worker of workers) {
+      if (!worker.available || worker.version !== version) {
+        worker.retire();
+        if (!worker.active)
+          workers.delete(worker);
+        continue;
+      }
+      count++;
+      if (!best || worker.active < best.active)
+        best = worker;
+    }
+    if (best && (!best.active || count >= size))
+      return best;
+    const next = createInitialHtmlWorker(version);
+    workers.add(next);
+    return next;
+  }
+  return {
+    async renderFromFlightData(payload, produce) {
+      payload.signal?.throwIfAborted();
+      try {
+        return await acquire(payload.version).render(payload, produce);
+      } catch (error) {
+        if (produce || !(error instanceof WorkerDisconnected))
+          throw error;
+        payload.signal?.throwIfAborted();
+        return acquire(payload.version).render(payload);
+      }
     },
     dispose() {
-      rejectPending(new Error("[webframez-react] Initial HTML worker disposed"));
-      stopWorker();
+      disposed = true;
+      for (const worker of workers)
+        worker.close(new Error("Initial HTML worker disposed"));
+      workers.clear();
     }
   };
 }
@@ -1552,8 +1666,8 @@ function parseCookies(rawCookieHeader) {
 function normalizeClientManifest(manifest, options) {
   const normalized = { ...manifest };
   const candidateNodeModulesDirs = /* @__PURE__ */ new Set([
-    import_node_path3.default.resolve(options.cwd, "node_modules"),
-    import_node_path3.default.resolve(options.distRootDir, "..", "..", "node_modules")
+    import_node_path2.default.resolve(options.cwd, "node_modules"),
+    import_node_path2.default.resolve(options.distRootDir, "..", "..", "node_modules")
   ]);
   const addAlias = (aliasKey, value) => {
     if (!(aliasKey in normalized)) {
@@ -1564,20 +1678,20 @@ function normalizeClientManifest(manifest, options) {
     const hashIndex = key.indexOf("#");
     const moduleKey = hashIndex < 0 ? key : key.slice(0, hashIndex);
     const exportSuffix = hashIndex < 0 ? "" : key.slice(hashIndex);
-    if (!import_node_path3.default.isAbsolute(moduleKey) && !moduleKey.includes(":") && !moduleKey.startsWith("file://")) {
-      const runtimePaths = [import_node_path3.default.resolve(options.cwd, moduleKey)];
+    if (!import_node_path2.default.isAbsolute(moduleKey) && !moduleKey.includes(":") && !moduleKey.startsWith("file://")) {
+      const runtimePaths = [import_node_path2.default.resolve(options.cwd, moduleKey)];
       if (options.pagesDir) {
-        const pageMarker = import_node_path3.default.relative(options.cwd, options.pagesDir).split(import_node_path3.default.sep).join("/") + "/";
+        const pageMarker = import_node_path2.default.relative(options.cwd, options.pagesDir).split(import_node_path2.default.sep).join("/") + "/";
         const pageIndex = moduleKey.indexOf(pageMarker);
         if (pageIndex >= 0 && !pageMarker.startsWith("../")) {
-          runtimePaths.push(import_node_path3.default.resolve(options.pagesDir, moduleKey.slice(pageIndex + pageMarker.length)));
+          runtimePaths.push(import_node_path2.default.resolve(options.pagesDir, moduleKey.slice(pageIndex + pageMarker.length)));
         }
       }
       const allowedRoots = [options.distRootDir, ...options.pagesDir ? [options.pagesDir] : [], ...candidateNodeModulesDirs];
       for (const runtimePath of runtimePaths) {
         const insideArtifact = allowedRoots.some((root) => {
-          const relative = import_node_path3.default.relative(import_node_path3.default.resolve(root), runtimePath);
-          return relative !== "" && relative !== ".." && !relative.startsWith(`..${import_node_path3.default.sep}`) && !import_node_path3.default.isAbsolute(relative);
+          const relative = import_node_path2.default.relative(import_node_path2.default.resolve(root), runtimePath);
+          return relative !== "" && relative !== ".." && !relative.startsWith(`..${import_node_path2.default.sep}`) && !import_node_path2.default.isAbsolute(relative);
         });
         if (insideArtifact) {
           addAlias(`${runtimePath}${exportSuffix}`, value);
@@ -1594,18 +1708,18 @@ function normalizeClientManifest(manifest, options) {
     } catch {
       continue;
     }
-    const marker = `${import_node_path3.default.sep}node_modules${import_node_path3.default.sep}`;
+    const marker = `${import_node_path2.default.sep}node_modules${import_node_path2.default.sep}`;
     const markerIndex = absolutePath.lastIndexOf(marker);
     if (markerIndex < 0) {
       continue;
     }
     const relativeModulePath = absolutePath.slice(markerIndex + marker.length);
-    const relativeModulePathPosix = relativeModulePath.split(import_node_path3.default.sep).join("/");
+    const relativeModulePathPosix = relativeModulePath.split(import_node_path2.default.sep).join("/");
     addAlias(`./node_modules/${relativeModulePathPosix}${exportSuffix}`, value);
     addAlias(`node_modules/${relativeModulePathPosix}${exportSuffix}`, value);
     addAlias(`${absolutePath}${exportSuffix}`, value);
     for (const nodeModulesDir of candidateNodeModulesDirs) {
-      const aliasPath = import_node_path3.default.join(nodeModulesDir, relativeModulePath);
+      const aliasPath = import_node_path2.default.join(nodeModulesDir, relativeModulePath);
       addAlias(`${aliasPath}${exportSuffix}`, value);
       addAlias(`${(0, import_node_url.pathToFileURL)(aliasPath).href}${exportSuffix}`, value);
     }
@@ -1616,8 +1730,8 @@ function createServerConsumerManifest(manifest) {
   const consumerManifest = {};
   const normalizeWorkerModuleId = (requestKey, rawModuleId) => {
     if (typeof rawModuleId === "string" && rawModuleId.trim() !== "") {
-      const isStagingModuleId = rawModuleId.startsWith("./.webframez-build/") || rawModuleId.includes(`${import_node_path3.default.sep}.webframez-build${import_node_path3.default.sep}`);
-      const isRuntimeBuildKey = requestKey.startsWith("file://") || requestKey.startsWith("/") && requestKey.includes(`${import_node_path3.default.sep}build${import_node_path3.default.sep}app${import_node_path3.default.sep}`);
+      const isStagingModuleId = rawModuleId.startsWith("./.webframez-build/") || rawModuleId.includes(`${import_node_path2.default.sep}.webframez-build${import_node_path2.default.sep}`);
+      const isRuntimeBuildKey = requestKey.startsWith("file://") || requestKey.startsWith("/") && requestKey.includes(`${import_node_path2.default.sep}build${import_node_path2.default.sep}app${import_node_path2.default.sep}`);
       if (isStagingModuleId && isRuntimeBuildKey) {
         if (requestKey.startsWith("file://")) {
           try {
@@ -1725,7 +1839,7 @@ function createManifestLoader(options) {
   let cache = null;
   return () => {
     const stat = import_node_fs2.default.statSync(options.manifestPath);
-    const cacheKey = `${Math.floor(stat.mtimeMs)}-${stat.size}`;
+    const cacheKey = `${stat.mtimeMs}-${stat.size}-${stat.ino}`;
     if (cache && cache.cacheKey === cacheKey) {
       return cache;
     }
@@ -1746,12 +1860,32 @@ function createManifestLoader(options) {
     return cache;
   };
 }
+var disposers = /* @__PURE__ */ new Set();
+function disposeHandlers() {
+  for (const dispose of disposers)
+    dispose();
+}
+function trackHandler(dispose) {
+  if (disposers.size === 0) {
+    process.once("exit", disposeHandlers);
+    process.on("SIGINT", disposeHandlers);
+    process.on("SIGTERM", disposeHandlers);
+  }
+  disposers.add(dispose);
+}
+function untrackHandler(dispose) {
+  if (!disposers.delete(dispose) || disposers.size)
+    return;
+  process.removeListener("exit", disposeHandlers);
+  process.removeListener("SIGINT", disposeHandlers);
+  process.removeListener("SIGTERM", disposeHandlers);
+}
 function createNodeRequestHandler(options) {
   const devServerId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  const distRootDir = import_node_path3.default.resolve(options.distRootDir);
-  const pagesDir = import_node_path3.default.resolve(options.pagesDir ?? import_node_path3.default.join(distRootDir, "pages"));
-  const manifestPath = import_node_path3.default.resolve(
-    options.manifestPath ?? import_node_path3.default.join(distRootDir, "react-client-manifest.json")
+  const distRootDir = import_node_path2.default.resolve(options.distRootDir);
+  const pagesDir = import_node_path2.default.resolve(options.pagesDir ?? import_node_path2.default.join(distRootDir, "pages"));
+  const manifestPath = import_node_path2.default.resolve(
+    options.manifestPath ?? import_node_path2.default.join(distRootDir, "react-client-manifest.json")
   );
   const basePath = normalizeBasePath(options.basePath);
   const assetsPrefix = options.assetsPrefix ?? `${basePath}/assets/`;
@@ -1759,27 +1893,27 @@ function createNodeRequestHandler(options) {
   const clientScriptUrl = options.clientScriptUrl ?? `${basePath}/assets/client.js`;
   const nodeEnv = process.env.NODE_ENV || "";
   const runningInWatchMode = Array.isArray(process.execArgv) && process.execArgv.includes("--watch");
+  const cacheRouteIndex = nodeEnv === "production" && !runningInWatchMode;
   const liveReloadEnabled = options.liveReloadPath !== false && (nodeEnv === "development" || runningInWatchMode);
   const liveReloadPath = !liveReloadEnabled ? "" : options.liveReloadPath ?? `${basePath || ""}/__webframez_live_reload`;
   const liveReloadClients = /* @__PURE__ */ new Set();
-  const router = createFileRouter({ pagesDir, onData: options.onData, onError: options.onError });
+  const router = createFileRouter({ pagesDir, onData: options.onData, onError: options.onError, onTiming: options.onTiming });
   const getManifestState = createManifestLoader({
     distRootDir,
     pagesDir,
     manifestPath,
     cwd: process.cwd()
   });
-  const initialHtmlWorker = createInitialHtmlWorker(pagesDir);
+  const initialHtmlWorker = createHtmlPool(options.ssrWorkers);
   const disposeRequestResources = () => {
     for (const response of liveReloadClients)
       response.end();
     liveReloadClients.clear();
+    untrackHandler(disposeRequestResources);
     initialHtmlWorker.dispose();
   };
-  process.once("exit", disposeRequestResources);
-  process.on("SIGINT", disposeRequestResources);
-  process.on("SIGTERM", disposeRequestResources);
-  const handleRequest = async (req, res) => {
+  trackHandler(disposeRequestResources);
+  const handleRequest = async (req, res, signal) => {
     if (!req.url) {
       res.statusCode = 400;
       res.end("Bad request");
@@ -1828,23 +1962,40 @@ function createNodeRequestHandler(options) {
     if (url.pathname === rscPath) {
       const manifestState2 = getManifestState();
       const pathname = stripBasePath(url.searchParams.get("path") || "/", basePath);
+      const prefetch = req.headers["x-webframez-prefetch"] === "intent";
+      if (prefetch && (req.method !== "GET" || options.auth || req.headers.cookie || req.headers.authorization || res.hasHeader("Set-Cookie") || req.__webframezCoreRequest?.auth)) {
+        res.statusCode = 204;
+        res.setHeader("Cache-Control", "no-store");
+        res.end();
+        return;
+      }
       const requestContext = await createRouteRequestContext(
         req,
         pathname,
         url.searchParams.get("path") || "/",
         options.auth,
-        res
+        res,
+        signal
       );
       const search = new URLSearchParams(url.searchParams.get("search") || "");
-      let resolved2 = await withRequestBasename(
-        basePath,
+      const resolved2 = await measure(
+        options.onTiming,
+        "route",
         () => router.resolve({
           pathname,
+          prefetch,
+          routeVersion: cacheRouteIndex ? manifestState2.cacheKey : void 0,
           searchParams: parseSearchParams(search),
           cookies: requestCookies,
           request: requestContext
         })
       );
+      if (prefetch && (resolved2.statusCode !== 200 || res.hasHeader("Set-Cookie") || requestContext.auth)) {
+        res.statusCode = 204;
+        res.setHeader("Cache-Control", "no-store");
+        res.end();
+        return;
+      }
       resolved2.head = { ...resolved2.head, basename: resolved2.head.basename ?? basePath };
       const authClient2 = requestContext.authClient;
       if (authClient2)
@@ -1859,7 +2010,11 @@ function createNodeRequestHandler(options) {
           pageModel: resolved2.pageModel
         }
       };
-      res.setHeader("Vary", "X-Webframez-RSC-Version");
+      signal.throwIfAborted();
+      if (prefetch) {
+        res.setHeader("X-Webframez-Prefetch", "public");
+      }
+      res.setHeader("Vary", "X-Webframez-RSC-Version, X-Webframez-Prefetch");
       res.setHeader("X-Webframez-React-Build", manifestState2.buildId);
       sendRSC(res, payload, {
         moduleMap: manifestState2.moduleMap,
@@ -1872,13 +2027,13 @@ function createNodeRequestHandler(options) {
     }
     if (url.pathname.startsWith(assetsPrefix)) {
       const relative = url.pathname.slice(assetsPrefix.length);
-      const filePath = import_node_path3.default.resolve(distRootDir, relative);
+      const filePath = import_node_path2.default.resolve(distRootDir, relative);
       if (!isWithinDirectory(filePath, distRootDir)) {
         res.statusCode = 400;
         res.end("Invalid path");
         return;
       }
-      const ext = import_node_path3.default.extname(filePath);
+      const ext = import_node_path2.default.extname(filePath);
       let stat;
       try {
         stat = await import_node_fs2.default.promises.stat(filePath);
@@ -1892,7 +2047,7 @@ function createNodeRequestHandler(options) {
       }
       setAssetContentType(res, ext);
       const isDevelopmentAsset = nodeEnv !== "production";
-      const isVersionedClientAsset = import_node_path3.default.basename(filePath) === "client.js" && url.searchParams.has("v");
+      const isVersionedClientAsset = import_node_path2.default.basename(filePath) === "client.js" && url.searchParams.has("v");
       const canCacheLongTerm = !isDevelopmentAsset && (isHashedAssetPath(filePath) || isVersionedClientAsset);
       res.setHeader(
         "Cache-Control",
@@ -1911,8 +2066,10 @@ function createNodeRequestHandler(options) {
         } catch {
         }
       }
-      const stream = import_node_fs2.default.createReadStream(sourcePath);
+      const stream = import_node_fs2.default.createReadStream(sourcePath, { signal });
       stream.on("error", () => {
+        if (signal.aborted)
+          return;
         if (!res.headersSent) {
           res.statusCode = 404;
         }
@@ -1932,11 +2089,14 @@ function createNodeRequestHandler(options) {
       }
       return;
     }
-    const routeRequest = await createRouteRequestContext(req, stripBasePath(url.pathname, basePath), url.pathname, options.auth, res);
-    let resolved = await withRequestBasename(
-      basePath,
+    const routeRequest = await createRouteRequestContext(req, stripBasePath(url.pathname, basePath), url.pathname, options.auth, res, signal);
+    const manifestState = getManifestState();
+    let resolved = await measure(
+      options.onTiming,
+      "route",
       () => router.resolve({
         pathname: stripBasePath(url.pathname, basePath),
+        routeVersion: cacheRouteIndex ? manifestState.cacheKey : void 0,
         searchParams: parseSearchParams(url.searchParams),
         cookies: requestCookies,
         request: routeRequest
@@ -1953,116 +2113,160 @@ function createNodeRequestHandler(options) {
       model: await wrapAuthModel(resolved.model, resolved.context, options.auth),
       head: resolved.head
     };
-    const manifestState = getManifestState();
     const renderErrors = [];
-    let initialFlightData = await renderRSCToString(initialPayload, {
-      moduleMap: manifestState.moduleMap,
-      onError: (error) => {
+    const report = (error) => {
+      if (!signal.aborted)
         renderErrors.push(reportRouteError(error, resolved.context, options.onError));
-      }
-    });
-    await Promise.all(renderErrors);
-    if (renderErrors.length) {
-      resolved = await router.resolveError(resolved.context, 500, "Internal server error");
-      initialFlightData = await renderRSCToString({ version: 2, format: "model", model: resolved.model, head: resolved.head }, {
-        moduleMap: manifestState.moduleMap,
-        onError: (error) => {
-          void reportRouteError(error, resolved.context, options.onError);
-        }
-      });
-    }
-    const transportBasePath = normalizeRuntimeBasePath(resolved.head.transportBasePath) ?? normalizeRuntimeBasePath(basePath) ?? "";
-    const shellClientScriptUrl = appendAssetVersion(
-      joinRuntimeAssetPath(
-        transportBasePath,
-        clientScriptUrl
-      ),
-      manifestState.buildId
-    );
-    const shellRscEndpoint = joinRuntimeBasePath(transportBasePath, "/rsc");
-    const shellBasename = normalizeRuntimeBasePath(resolved.head.basename) ?? normalizeRuntimeBasePath(basePath) ?? "";
-    const shellRouteBasePath = normalizeRuntimeBasePath(resolved.head.routeBasePath) ?? "";
-    let rootHtml;
-    try {
-      rootHtml = await initialHtmlWorker.renderFromFlightData({
-        flightData: initialFlightData,
-        moduleMap: manifestState.serverConsumerModuleMap
-      });
-    } catch (error) {
-      if (!renderErrors.length)
-        await reportRouteError(error, resolved.context, options.onError);
-      try {
-        initialHtmlWorker.dispose();
-        rootHtml = await initialHtmlWorker.renderFromFlightData({
-          flightData: initialFlightData,
-          moduleMap: manifestState.serverConsumerModuleMap
-        });
-      } catch (retryError) {
-        console.error("[webframez-react] Retry for initial HTML failed", retryError);
-        try {
-          initialHtmlWorker.dispose();
-          rootHtml = await initialHtmlWorker.renderFromFlightData({
-            flightData: initialFlightData,
-            moduleMap: manifestState.serverConsumerModuleMap
-          });
-        } catch (flightRenderError) {
-          console.error("[webframez-react] Flight-to-HTML render failed", flightRenderError);
-          await sendTextResponse(
-            req,
-            res,
-            createInitialHtmlErrorMarkup("Failed to render initial React HTML."),
-            {
-              statusCode: 500,
-              contentType: "text/html; charset=utf-8",
-              compress: nodeEnv === "production"
-            }
-          );
-          return;
-        }
-      }
-    }
-    await sendTextResponse(
-      req,
-      res,
-      createHTMLShell({
+    };
+    const responseOptions = {
+      statusCode: resolved.statusCode,
+      contentType: "text/html; charset=utf-8",
+      cacheControl: "no-store, no-cache, must-revalidate, proxy-revalidate",
+      compress: nodeEnv === "production"
+    };
+    const shell = () => {
+      const transport = normalizeRuntimeBasePath(resolved.head.transportBasePath) ?? normalizeRuntimeBasePath(basePath) ?? "";
+      return {
         title: resolved.head.title || "Webframez React",
         headTags: renderHeadToString(resolved.head),
         bodyClassName: resolved.head.bodyClassName || "",
-        clientScriptUrl: shellClientScriptUrl,
+        clientScriptUrl: appendAssetVersion(joinRuntimeAssetPath(transport, clientScriptUrl), manifestState.buildId),
         buildId: manifestState.buildId,
-        rscEndpoint: shellRscEndpoint,
-        rootHtml,
-        initialFlightData,
-        basename: shellBasename,
-        routeBasePath: shellRouteBasePath,
+        rscEndpoint: joinRuntimeBasePath(transport, "/rsc"),
+        basename: normalizeRuntimeBasePath(resolved.head.basename) ?? normalizeRuntimeBasePath(basePath) ?? "",
+        routeBasePath: normalizeRuntimeBasePath(resolved.head.routeBasePath) ?? "",
         bodyStartHtml: resolved.head.bodyStartHtml || "",
         bodyEndHtml: resolved.head.bodyEndHtml || "",
         liveReloadPath: liveReloadPath || void 0,
         liveReloadServerId: liveReloadPath ? devServerId : void 0
-      }),
-      {
-        statusCode: resolved.statusCode,
-        contentType: "text/html; charset=utf-8",
-        cacheControl: "no-store, no-cache, must-revalidate, proxy-revalidate",
-        compress: nodeEnv === "production"
+      };
+    };
+    const workerOptions = {
+      moduleMap: manifestState.serverConsumerModuleMap,
+      version: manifestState.cacheKey,
+      signal
+    };
+    const flightOptions = {
+      moduleMap: manifestState.moduleMap,
+      signal,
+      onError: report
+    };
+    try {
+      if (options.streaming && req.method === "GET" && resolved.statusCode === 200) {
+        const { start } = createShellParts(shell());
+        const rendering = new AbortController();
+        const abort = () => rendering.abort();
+        signal.addEventListener("abort", abort, { once: true });
+        let flightData2;
+        try {
+          await measure(options.onTiming, "html", () => initialHtmlWorker.renderFromFlightData({
+            ...workerOptions,
+            onChunk: async (chunk) => {
+              signal.throwIfAborted();
+              if (!res.headersSent) {
+                res.statusCode = resolved.statusCode;
+                res.setHeader("Content-Type", responseOptions.contentType);
+                res.setHeader("Cache-Control", responseOptions.cacheControl);
+                res.write(start);
+              }
+              if (!res.write(chunk))
+                await (0, import_node_events.once)(res, "drain", { signal });
+            }
+          }, async (onChunk) => {
+            flightData2 = await measure(options.onTiming, "flight", () => renderFlight(initialPayload, {
+              ...flightOptions,
+              signal: rendering.signal,
+              onChunk
+            }));
+          }));
+          signal.throwIfAborted();
+          const parts = createShellParts({ ...shell(), initialFlightData: encodeInitialFlight(flightData2) });
+          if (!res.headersSent) {
+            await sendTextResponse(req, res, parts.start + parts.end, responseOptions);
+          } else {
+            res.end(parts.end);
+          }
+        } finally {
+          signal.removeEventListener("abort", abort);
+          rendering.abort();
+        }
+        return;
       }
-    );
+      let flightData = await measure(options.onTiming, "flight", () => renderFlight(initialPayload, flightOptions));
+      if (renderErrors.length) {
+        await Promise.all(renderErrors);
+        resolved = await router.resolveError(resolved.context, 500, "Internal server error");
+        responseOptions.statusCode = resolved.statusCode;
+        flightData = await renderFlight({ version: 2, format: "model", model: resolved.model, head: resolved.head }, flightOptions);
+      }
+      const rootHtml = await measure(options.onTiming, "html", () => initialHtmlWorker.renderFromFlightData({
+        ...workerOptions,
+        flightData
+      }));
+      signal.throwIfAborted();
+      await sendTextResponse(req, res, createHTMLShell({
+        ...shell(),
+        rootHtml,
+        initialFlightData: encodeInitialFlight(flightData)
+      }), responseOptions);
+    } catch (error) {
+      if (signal.aborted)
+        return;
+      if (!renderErrors.length)
+        report(error);
+      await Promise.all(renderErrors);
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      await sendTextResponse(req, res, createInitialHtmlErrorMarkup("Failed to render initial React HTML."), {
+        ...responseOptions,
+        statusCode: 500
+      });
+    }
   };
-  return (req, res) => withRequestBasename(basePath, () => handleRequest(req, res));
+  async function handler(req, res) {
+    const controller = new AbortController();
+    const abort = () => {
+      if (!res.writableFinished)
+        controller.abort();
+    };
+    req.once("aborted", abort);
+    res.once("close", abort);
+    const cleanup = () => {
+      req.off("aborted", abort);
+      res.off("close", abort);
+      res.off("finish", cleanup);
+      res.off("close", cleanup);
+    };
+    res.once("finish", cleanup);
+    res.once("close", cleanup);
+    if (req.aborted || res.destroyed)
+      abort();
+    try {
+      if (!controller.signal.aborted) {
+        await withRequestBasename(basePath, () => handleRequest(req, res, controller.signal));
+      }
+    } catch (error) {
+      if (!controller.signal.aborted)
+        throw error;
+    }
+  }
+  return Object.assign(handler, { dispose: disposeRequestResources });
 }
 var standaloneHtmlWorker;
 async function renderReactToHtml(element) {
   if (!standaloneHtmlWorker) {
-    standaloneHtmlWorker = createInitialHtmlWorker(process.cwd());
+    standaloneHtmlWorker = createHtmlPool();
     process.once("exit", disposeReactHtmlRenderer);
   }
-  const flightData = await renderRSCToString({ model: element }, {
+  const flightData = await renderFlight({ model: element }, {
     moduleMap: {},
     onError: (error) => {
       console.error("[webframez-react] HTML render failed", error);
     }
   });
-  return standaloneHtmlWorker.renderFromFlightData({ flightData, moduleMap: {} });
+  return standaloneHtmlWorker.renderFromFlightData({ flightData, moduleMap: {}, version: "standalone" });
 }
 function disposeReactHtmlRenderer() {
   process.removeListener("exit", disposeReactHtmlRenderer);

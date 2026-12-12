@@ -1,5 +1,5 @@
 import type { RouteFacade } from "@webtypen/webframez-core";
-import type { CreateNodeHandlerOptions } from "./http";
+import type { CreateNodeHandlerOptions } from "./http.js";
 
 export type WebframezCoreRouteMethod = "GET" | "POST" | "PUT" | "DELETE";
 export type WebframezCoreRouteMiddleware = string | string[];
@@ -41,21 +41,31 @@ export interface WebframezCoreRouteFacadeExtensions {
 
 // Augment the defining module; the package root re-exports this same class.
 // Also augmenting the root creates conflicting polymorphic `this` types.
-declare module "@webtypen/webframez-core/dist/Router/Route" {
+declare module "@webtypen/webframez-core/dist/Router/Route.js" {
   interface RouteFacade extends WebframezCoreRouteFacadeExtensions {}
 }
 
-declare module "webframez-core/dist/Router/Route" {
+declare module "webframez-core/dist/Router/Route.js" {
   interface RouteFacade extends WebframezCoreRouteFacadeExtensions {}
 }
 
-export function initWebframezReact<T extends RouteFacade>(
+// A linked app and the framework can resolve separate copies of Core.
+// Only require the public registration methods used before augmentation.
+type CoreRouteFacade = Pick<RouteFacade, "get" | "post" | "put" | "delete"> & {
+  extend(name: string, factory: () => (...args: any[]) => any): unknown;
+};
+
+export function initWebframezReact<T extends CoreRouteFacade>(
   route: T,
 ): T & WebframezCoreRouteFacadeExtensions;
+
 export const setupWebframezCoreReactRoute: typeof initWebframezReact;
+
 export function resolveWebframezReactRouteOptions(
   path: string,
   options?: WebframezCoreReactRenderRouteOptions,
 ): CreateNodeHandlerOptions & WebframezReactBuildTarget;
+
 export function getRegisteredReactBuildTargets(): WebframezReactBuildTarget[];
+
 export function clearRegisteredReactBuildTargets(): void;

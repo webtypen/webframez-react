@@ -5,7 +5,7 @@ import type {
   RouteDataHook,
   RouteRequestContext,
   RouteSearchParams,
-} from "./types";
+} from "./types.js";
 
 export type ResolvedRoute = {
   statusCode: number;
@@ -16,9 +16,13 @@ export type ResolvedRoute = {
   pageModel?: ReactNode;
 };
 
-export function createFileRouter(options: { pagesDir: string; onData?: RouteDataHook; onError?: (error: unknown, context: RouteContext) => boolean | void | Promise<boolean | void> }): {
+export function createFileRouter(options: { pagesDir: string; onTiming?: import("./types.js").RenderTimingHook; onData?: RouteDataHook; onError?: (error: unknown, context: RouteContext) => boolean | void | Promise<boolean | void> }): {
   resolve(input: {
+    /** Resolve only pages explicitly allowing public intent requests. */
+    prefetch?: boolean;
     pathname: string;
+    /** Reuse compiled page modules and the route index while this build version stays unchanged. */
+    routeVersion?: string;
     searchParams: RouteSearchParams;
     cookies?: Record<string, string>;
     request?: RouteRequestContext;
@@ -28,5 +32,7 @@ export function createFileRouter(options: { pagesDir: string; onData?: RouteData
 };
 
 export function parseSearchParams(query: URLSearchParams): RouteSearchParams;
+
 export function renderHeadToString(head: HeadConfig): string;
+
 export function RouteChildren(): ReactNode;

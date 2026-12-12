@@ -121,6 +121,13 @@ function normalizeManifestChunkFiles(manifest, assetsByName = getEmittedChunkAss
 
 class ClientManifestExportAliasesPlugin {
   apply(compiler) {
+    compiler.hooks.afterCompile.tap("ClientManifestExportAliasesPlugin", compilation => {
+      // Webpack records parent directories alongside the compiled Flight inputs.
+      // Writing the manifest changes the output directory's mtime. Keep watching
+      // its individual source files without triggering another build for that write.
+      if (compiler.watchMode) compilation.fileDependencies.delete(distDir);
+    });
+
     compiler.hooks.thisCompilation.tap("ClientManifestExportAliasesPlugin", compilation => {
       compilation.hooks.processAssets.tap({ name: "ClientManifestExportAliasesPlugin", stage: compiler.webpack.Compilation.PROCESS_ASSETS_STAGE_REPORT + 1 }, () => {
       const manifestAsset = compilation.getAsset("react-client-manifest.json");

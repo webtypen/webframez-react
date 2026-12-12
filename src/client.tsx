@@ -23,10 +23,12 @@ type ClientOptions = {
 };
 
 export type RouterClient = {
-  push: (href: string) => void;
+  push: (href: string, options?: { prefetch?: "intent" }) => void;
   replace: (href: string) => void;
   refresh: () => void;
   refreshContext: () => void;
+  prefetch?: (href: string) => void;
+  invalidatePrefetch?: () => void;
 };
 
 const noopRouter: RouterClient = {
@@ -313,6 +315,7 @@ export function useCookie(): CookieClient {
           return;
         }
         document.cookie = buildCookieString(name, value, options);
+        readGlobalRouter()?.invalidatePrefetch?.();
       },
       remove: (name, options) => {
         if (typeof document === "undefined") {
@@ -322,6 +325,7 @@ export function useCookie(): CookieClient {
           ...(options ?? {}),
           maxAge: 0,
         });
+        readGlobalRouter()?.invalidatePrefetch?.();
       },
     }),
     []
@@ -440,17 +444,12 @@ function createManagedHeadKey(tagName: string, attrs: Record<string, unknown>) {
 }
 
 function createManagedElementKey(element: Element) {
-  if (element.tagName.toLowerCase() === "script" && element.textContent) {
-    const attrs: Record<string, string> = { content: element.textContent };
-    for (const attr of Array.from(element.attributes)) {
-      attrs[attr.name] = attr.value;
-    }
-    return createManagedHeadKey(element.tagName, attrs);
-  }
-
-  const attrs: Record<string, string> = {};
+  const isScript = element.tagName.toLowerCase() === "script";
+  const attrs: Record<string, string | boolean> = {};
+  if (isScript && element.textContent) attrs.content = element.textContent;
   for (const attr of Array.from(element.attributes)) {
-    attrs[attr.name] = attr.value;
+    // Boolean HTML attributes serialize as empty strings in the DOM.
+    attrs[attr.name] = isScript && (attr.name === "async" || attr.name === "defer") ? true : attr.value;
   }
 
   return createManagedHeadKey(element.tagName, attrs);
@@ -506,33 +505,21 @@ function applyHead(head: HeadConfig) {
   }
 
   const normalizedHead = normalizeHeadConfig(head) ?? head;
-  applyHeadRuntimeGlobals(normalizedHead);
   document.body.className = normalizedHead.bodyClassName || "";
 
   document.title = normalizedHead.title || "Webframez React";
 
-  const desiredManagedTags = collectManagedHeadTags(normalizedHead);
-  const desiredManagedKeys = new Set(
-    desiredManagedTags.map((tag) => createManagedHeadKey(tag.tagName, tag.attrs)),
+  const missingTags = new Map(
+    collectManagedHeadTags(normalizedHead).map(tag => [createManagedHeadKey(tag.tagName, tag.attrs), tag] as const),
   );
-  const mountedManagedKeys = new Set<string>();
 
   for (const managedNode of document.head.querySelectorAll(MANAGED_HEAD_SELECTOR)) {
-    const key = createManagedElementKey(managedNode);
-    if (desiredManagedKeys.has(key) && !mountedManagedKeys.has(key)) {
-      mountedManagedKeys.add(key);
-      continue;
+    if (!missingTags.delete(createManagedElementKey(managedNode))) {
+      managedNode.remove();
     }
-
-    managedNode.remove();
   }
 
-  for (const tag of desiredManagedTags) {
-    const key = createManagedHeadKey(tag.tagName, tag.attrs);
-    if (mountedManagedKeys.has(key)) {
-      continue;
-    }
-
+  for (const tag of missingTags.values()) {
     if (tag.tagName === "meta") {
       appendManagedMetaTag(tag.attrs);
     } else if (tag.tagName === "link") {
@@ -542,7 +529,6 @@ function applyHead(head: HeadConfig) {
     } else {
       appendManagedHtmlTag(tag.attrs.html);
     }
-    mountedManagedKeys.add(key);
   }
 }
 
@@ -551,13 +537,12 @@ function applyHeadRuntimeGlobals(head: HeadConfig) {
     return;
   }
 
-  const normalizedHead = normalizeHeadConfig(head) ?? head;
-  const normalizedBasename = normalizeHeadBasename(normalizedHead.basename);
+  const normalizedBasename = normalizeHeadBasename(head.basename);
   const normalizedRouteBasePath = normalizeHeadBasename(
-    normalizedHead.routeBasePath,
+    head.routeBasePath,
   );
   const normalizedTransportBasePath = normalizeHeadBasename(
-    normalizedHead.transportBasePath,
+    head.transportBasePath,
   );
   (window as Window & { __RSC_BASENAME?: string }).__RSC_BASENAME = normalizedBasename ?? "";
   (window as Window & { __RSC_ROUTE_BASE_PATH?: string }).__RSC_ROUTE_BASE_PATH =
@@ -573,7 +558,11 @@ function createReadableStreamFromString(value: string) {
 
   return new ReadableStream<Uint8Array>({
     start(controller) {
-      controller.enqueue(encoder.encode(value));
+      const prefix = "wfz:base64:";
+      const bytes = value.startsWith(prefix)
+        ? Uint8Array.from(atob(value.slice(prefix.length)), char => char.charCodeAt(0))
+        : encoder.encode(value);
+      controller.enqueue(bytes);
       controller.close();
     },
   });
@@ -617,7 +606,119 @@ function createInitialResponse(rscEndpoint: string) {
   );
 }
 
+function navigationUrl(href: string) {
+  const base = href.startsWith("?") || href.startsWith("#") ? window.location.href : window.location.origin;
+  return new URL(href, base);
+}
+
+function flightUrl(url: URL, rscEndpoint: string) {
+  const endpoint = resolveRscEndpoint(rscEndpoint);
+  const requestPath = resolveRouteRequestPath(url.pathname);
+  return `${endpoint}?path=${encodeURIComponent(requestPath)}&search=${encodeURIComponent(url.search)}`;
+}
+
+function requestFlight(endpoint: string, signal: AbortSignal, prefetch = false) {
+  return fetch(endpoint, {
+    signal,
+    cache: "no-store",
+    credentials: prefetch ? "omit" : "same-origin",
+    ...(prefetch ? { mode: "same-origin", redirect: "error" } as const : {}),
+    headers: {
+      Accept: "text/x-component",
+      "X-Webframez-RSC-Version": "2",
+      ...(prefetch ? { "X-Webframez-Prefetch": "intent" } : {}),
+    },
+  });
+}
+
+// Keep only the most recent public intent, scoped to this mounted router.
+function createIntentPrefetch(rscEndpoint: string) {
+  const ttl = 5_000;
+  const starts: number[] = [];
+  let current: {
+    endpoint: string;
+    buildId: string;
+    expires: number;
+    timer: number;
+    controller: AbortController;
+    response: Promise<Response | null>;
+  } | null = null;
+
+  function invalidate() {
+    if (!current) return;
+    window.clearTimeout(current.timer);
+    current.controller.abort();
+    current = null;
+  }
+
+  function allowed() {
+    const connection = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
+    const runtime = window as Window & { __WEBFRAMEZ_AUTH_FETCH_INSTALLED__?: boolean };
+    return !connection?.saveData && !document.hidden && !runtime.__WEBFRAMEZ_AUTH_FETCH_INSTALLED__
+      && !document.querySelector('meta[name="webframez-auth"]');
+  }
+
+  function start(href: string) {
+    const buildId = getRuntimeBuildId();
+    if (!buildId || !allowed() || href.startsWith("#")) return;
+    const url = navigationUrl(href);
+    if (url.origin !== window.location.origin || (url.pathname === window.location.pathname && url.search === window.location.search)) return;
+
+    const endpoint = flightUrl(url, rscEndpoint);
+    const now = Date.now();
+    if (current?.endpoint === endpoint && current.buildId === buildId && current.expires > now) return;
+    invalidate();
+
+    // Aborting a request cannot undo work already started on the server.
+    while (starts.length && starts[0] <= now - ttl) starts.shift();
+    if (starts.length >= 4) return;
+    starts.push(now);
+
+    const controller = new AbortController();
+    const response = requestFlight(endpoint, controller.signal, true).then(result => {
+      if (result.status === 200 && !result.redirected && result.headers.get("X-Webframez-Prefetch") === "public"
+        && result.headers.get(BUILD_ID_HEADER) === buildId && result.headers.get("Content-Type")?.split(";")[0] === "text/x-component") {
+        return result;
+      }
+      controller.abort();
+      return null;
+    }).catch(() => null);
+    current = { endpoint, buildId, expires: now + ttl, timer: window.setTimeout(invalidate, ttl), controller, response };
+  }
+
+  async function consume(endpoint: string, signal: AbortSignal) {
+    const entry = current;
+    if (!entry || entry.endpoint !== endpoint || entry.expires <= Date.now() || !allowed()) {
+      invalidate();
+      return null;
+    }
+
+    // A click promotes the request to a navigation. Its lifetime now follows the navigation signal.
+    window.clearTimeout(entry.timer);
+    signal.addEventListener("abort", invalidate, { once: true });
+    try {
+      const response = await entry.response;
+      if (!response || current !== entry || entry.buildId !== getRuntimeBuildId()) return null;
+
+      // Decode only on click, never execute page modules on hover.
+      const payload = await (createFromFetch(Promise.resolve(response)) as Promise<ClientNavigationPayload>);
+      if (current !== entry || !allowed() || payload.version !== 2 || payload.head.meta?.some(meta => meta.name === "webframez-auth")) return null;
+      current = null;
+      return payload;
+    } catch {
+      return null;
+    } finally {
+      signal.removeEventListener("abort", invalidate);
+      if (current === entry) invalidate();
+    }
+  }
+
+  return { start, consume, invalidate };
+}
+
 function createApp(initialResponse: Promise<ClientNavigationPayload>, rscEndpoint: string, rootId: string) {
+  const prefetch = createIntentPrefetch(rscEndpoint);
+
   return function App() {
     const initialPayload = React.use(initialResponse);
     const hasInitialSplitTree =
@@ -636,22 +737,19 @@ function createApp(initialResponse: Promise<ClientNavigationPayload>, rscEndpoin
     const [renderSplitTree, setRenderSplitTree] = useState(hasInitialSplitTree);
 
     const navigationRequest = useRef<AbortController | null>(null);
+    const currentRoute = useRef(window.location.pathname + window.location.search);
 
-    async function fetchRoutePayload(url: URL, signal: AbortSignal) {
-      const endpoint = resolveRscEndpoint(rscEndpoint);
-      const requestPath = resolveRouteRequestPath(url.pathname);
-      const fetchResponse = await fetch(
-        `${endpoint}?path=${encodeURIComponent(requestPath)}&search=${encodeURIComponent(url.search)}`,
-        {
-          signal,
-          cache: "no-store",
-          credentials: "same-origin",
-          headers: {
-            Accept: "text/x-component",
-            "X-Webframez-RSC-Version": "2",
-          },
-        }
-      );
+    async function fetchRoutePayload(url: URL, signal: AbortSignal, useIntent: boolean) {
+      const endpoint = flightUrl(url, rscEndpoint);
+      if (useIntent) {
+        const payload = await prefetch.consume(endpoint, signal);
+        if (payload) return payload;
+        if (signal.aborted) throw signal.reason;
+      } else {
+        prefetch.invalidate();
+      }
+
+      const fetchResponse = await requestFlight(endpoint, signal);
 
       if (hasBuildMismatch(fetchResponse.headers.get(BUILD_ID_HEADER))) {
         fullReloadTo(url);
@@ -663,23 +761,24 @@ function createApp(initialResponse: Promise<ClientNavigationPayload>, rscEndpoin
       return await (response as Promise<ClientNavigationPayload>);
     }
 
-    async function navigate(url: URL, mode: "push" | "replace" | "none" = "push") {
+    async function navigate(url: URL, mode: "push" | "replace" | "none" = "push", useIntent = false) {
       navigationRequest.current?.abort();
       const request = new AbortController();
       navigationRequest.current = request;
       setPending(true);
 
       try {
-        const nextPayload = await fetchRoutePayload(url, request.signal);
+        const nextPayload = await fetchRoutePayload(url, request.signal, useIntent);
         if (request.signal.aborted || navigationRequest.current !== request) return;
-        applyHead(nextPayload.head);
+        applyHeadRuntimeGlobals(nextPayload.head);
         setHead(nextPayload.head);
         setTree(nextPayload.model);
         setContextTree(nextPayload.contextModel);
         setPageTree(nextPayload.pageModel);
         setRenderSplitTree(false);
 
-        const nextHref = `${url.pathname}${url.search}${url.hash}`;
+        currentRoute.current = url.pathname + url.search;
+        const nextHref = currentRoute.current + url.hash;
         if (mode === "replace") {
           history.replaceState(null, "", nextHref);
           scrollToTop();
@@ -696,7 +795,11 @@ function createApp(initialResponse: Promise<ClientNavigationPayload>, rscEndpoin
         fullReloadTo(url);
         setTree(<p>Failed to load route.</p>);
       } finally {
-        if (navigationRequest.current === request) setPending(false);
+        if (navigationRequest.current === request) {
+          // A resolved Flight root can still have pending Suspense boundaries.
+          navigationRequest.current = null;
+          setPending(false);
+        }
       }
     }
 
@@ -731,24 +834,41 @@ function createApp(initialResponse: Promise<ClientNavigationPayload>, rscEndpoin
       setMounted(true);
 
       const onPopState = () => {
-        void navigate(new URL(window.location.href), "none");
+        const url = new URL(window.location.href);
+        if (url.pathname + url.search === currentRoute.current) {
+          // Fragment navigation is native. Cancel a superseded request on history traversal.
+          navigationRequest.current?.abort();
+          return;
+        }
+        void navigate(url, "none");
       };
 
       window.addEventListener("popstate", onPopState);
+      window.addEventListener("pagehide", prefetch.invalidate);
+      window.addEventListener("storage", prefetch.invalidate);
+      document.addEventListener("submit", prefetch.invalidate, true);
 
       return () => {
         window.removeEventListener("popstate", onPopState);
+        window.removeEventListener("pagehide", prefetch.invalidate);
+        window.removeEventListener("storage", prefetch.invalidate);
+        document.removeEventListener("submit", prefetch.invalidate, true);
+        prefetch.invalidate();
         navigationRequest.current?.abort();
       };
     }, []);
 
     const routerValue = React.useMemo<RouterClient>(
       () => ({
-        push: (href: string) => {
-          void navigate(new URL(href, window.location.origin), "push");
+        prefetch: (href: string) => {
+          if (!navigationRequest.current) prefetch.start(href);
+        },
+        invalidatePrefetch: prefetch.invalidate,
+        push: (href, options) => {
+          void navigate(navigationUrl(href), "push", options?.prefetch === "intent");
         },
         replace: (href: string) => {
-          void navigate(new URL(href, window.location.origin), "replace");
+          void navigate(navigationUrl(href), "replace");
         },
         refresh: () => {
           void navigate(new URL(window.location.href), "none");
@@ -823,8 +943,7 @@ export function mountWebframezClient(options: ClientOptions = {}) {
     runtime.__WEBFRAMEZ_AUTH_FETCH_INSTALLED__ = true;
   }
 
-  const endpointFromGlobal =
-    typeof window !== "undefined" && (window as Window & { __RSC_ENDPOINT?: string }).__RSC_ENDPOINT;
+  const endpointFromGlobal = (window as Window & { __RSC_ENDPOINT?: string }).__RSC_ENDPOINT;
   const rscEndpoint = options.rscEndpoint ?? endpointFromGlobal ?? "/rsc";
 
   const initialResponse = Promise.resolve(createInitialResponse(rscEndpoint)).then((payload) => {

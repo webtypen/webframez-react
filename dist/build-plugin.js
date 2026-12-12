@@ -37,13 +37,14 @@ function normalizeManifestChunkFiles(distRootDir, manifestPath) {
     if (!entry || !Array.isArray(entry.chunks)) {
       continue;
     }
-    const nextChunks = entry.chunks.map((chunk, index, chunks) => {
+    const previousChunks = entry.chunks;
+    const nextChunks = previousChunks.map((chunk, index, chunks) => {
       if (index % 2 === 1 && typeof chunks[index - 1] === "string") {
         return assetsByName.get(chunks[index - 1]) || chunk;
       }
       return chunk;
     });
-    if (nextChunks.some((chunk, index) => chunk !== entry.chunks?.[index])) {
+    if (nextChunks.some((chunk, index) => chunk !== previousChunks[index])) {
       entry.chunks = nextChunks;
       changed = true;
     }

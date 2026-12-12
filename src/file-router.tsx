@@ -1,4 +1,5 @@
 import { reportRouteError, type RouteErrorHook } from "./report-error";
+import { measure } from "./timing";
 import fs from "node:fs";
 import Module from "node:module";
 import path from "node:path";
@@ -32,7 +33,9 @@ type RouteEntry = {
 };
 
 type ResolveInput = {
+  prefetch?: boolean;
   pathname: string;
+  routeVersion?: string;
   searchParams: RouteSearchParams;
   cookies?: Record<string, string>;
   request?: RouteRequestContext;
@@ -104,7 +107,7 @@ function walkFiles(dir: string): string[] {
       const fullPath = path.join(current, entry.name);
       if (entry.isDirectory()) {
         stack.push(fullPath);
-      } else if (entry.isFile()) {
+      } else if (entry.isFile() && entry.name === "index.js") {
         result.push(fullPath);
       }
     }
@@ -116,9 +119,14 @@ function walkFiles(dir: string): string[] {
 function readSearchParams(urlSearchParams: URLSearchParams): RouteSearchParams {
   const output: RouteSearchParams = {};
 
-  for (const key of urlSearchParams.keys()) {
-    const values = urlSearchParams.getAll(key);
-    output[key] = values.length <= 1 ? (values[0] ?? "") : values;
+  for (const [key, value] of urlSearchParams) {
+    if (!Object.hasOwn(output, key)) {
+      Object.defineProperty(output, key, { value, enumerable: true, writable: true, configurable: true });
+    } else {
+      const current = output[key];
+      if (Array.isArray(current)) current.push(value);
+      else output[key] = [current, value];
+    }
   }
 
   return output;
@@ -209,8 +217,7 @@ function toRouteEntry(pagesDir: string, filePath: string): RouteEntry | null {
   };
 }
 
-function matchRoute(entry: RouteEntry, pathname: string): RouteParams | null {
-  const targetSegments = splitSegments(pathname);
+function matchRoute(entry: RouteEntry, targetSegments: string[]): RouteParams | null {
   const params: RouteParams = {};
 
   for (let index = 0; index < entry.segments.length; index += 1) {
@@ -393,30 +400,43 @@ export function renderHeadToString(head: HeadConfig) {
   return tags.join("\n");
 }
 
-function clearModuleCache(modulePath: string, rootDir: string, visited = new Set<string>()) {
-  const resolvedPath = require.resolve(modulePath);
-  if (visited.has(resolvedPath)) {
-    return;
+// A fresh virtual parent on invalidation lets Node collect old module.children
+// graphs, including on watch reloads. Only compiled code is shared across requests.
+function createPageLoader(pagesDir: string) {
+  const parent = path.resolve(pagesDir, "__webframez_pages__.cjs");
+  const load = Module.createRequire(parent);
+  const loaded = new Map<string, unknown>();
+  const files = new Map<string, boolean>();
+  const root = (fs.existsSync(pagesDir) ? fs.realpathSync(pagesDir) : path.resolve(pagesDir)) + path.sep;
+
+  function exists(filename: string) {
+    if (!files.has(filename)) files.set(filename, fs.existsSync(filename));
+    return files.get(filename)!;
   }
 
-  visited.add(resolvedPath);
-  const cachedModule = require.cache[resolvedPath];
-  if (!cachedModule) {
-    return;
+  function resolveModule<T>(filename: string): T {
+    if (!loaded.has(filename)) loaded.set(filename, load(path.resolve(filename)));
+    return loaded.get(filename) as T;
   }
 
-  for (const child of cachedModule.children) {
-    if (child.id.startsWith(rootDir)) {
-      clearModuleCache(child.id, rootDir, visited);
+  function invalidate() {
+    const seen = new Set<NodeModule>();
+    function visit(entry: NodeModule | undefined) {
+      if (!entry || seen.has(entry) || !entry.filename.startsWith(root)) return;
+      seen.add(entry);
+      for (const child of entry.children) visit(child);
+      if (load.cache[entry.filename] === entry) delete load.cache[entry.filename];
     }
+
+    for (const filename of loaded.keys()) {
+      // The file may already have been deleted by a rebuild.
+      const relative = path.relative(pagesDir, filename);
+      visit(load.cache[path.join(root, relative)] ?? load.cache[path.resolve(filename)]);
+    }
+    loaded.clear();
   }
 
-  delete require.cache[resolvedPath];
-}
-
-function resolveModule<T>(modulePath: string, rootDir: string): T {
-  clearModuleCache(modulePath, rootDir);
-  return require(modulePath) as T;
+  return { resolveModule, invalidate, exists };
 }
 
 async function resolveHead<TContext extends RouteContext | ErrorPageProps>(
@@ -442,26 +462,17 @@ async function resolvePageData<TData>(
 }
 
 function findBestMatch(entries: RouteEntry[], pathname: string) {
-  const matches: Array<{ entry: RouteEntry; params: RouteParams }> = [];
+  const targetSegments = splitSegments(pathname);
 
+  // buildRouteEntries already sorts the most specific routes first.
   for (const entry of entries) {
-    const params = matchRoute(entry, pathname);
+    const params = matchRoute(entry, targetSegments);
     if (params) {
-      matches.push({ entry, params });
+      return { entry, params };
     }
   }
 
-  matches.sort((a, b) => {
-    if (b.entry.staticCount !== a.entry.staticCount) {
-      return b.entry.staticCount - a.entry.staticCount;
-    }
-    if (a.entry.catchAllCount !== b.entry.catchAllCount) {
-      return a.entry.catchAllCount - b.entry.catchAllCount;
-    }
-    return b.entry.segments.length - a.entry.segments.length;
-  });
-
-  return matches[0] ?? null;
+  return null;
 }
 
 function normalizeAbortStatus(value: unknown) {
@@ -498,7 +509,7 @@ function isRouteAbort(value: unknown): value is RouteAbort {
   }
 }
 
-export function createFileRouter(options: { pagesDir: string; onData?: RouteDataHook; onError?: RouteErrorHook }) {
+export function createFileRouter(options: { pagesDir: string; onData?: RouteDataHook; onError?: RouteErrorHook; onTiming?: import("./types").RenderTimingHook }) {
   installForcedPackageResolution();
 
   const pagesDir = options.pagesDir;
@@ -506,10 +517,20 @@ export function createFileRouter(options: { pagesDir: string; onData?: RouteData
   const layoutPath = path.join(pagesDir, "layout.js");
   const errorPath = path.join(pagesDir, "errors.js");
   const middlewaresPath = path.join(pagesDir, "middlewares.js");
+  let loader = createPageLoader(pagesDir);
+  let routeIndex: { version?: string; entries: RouteEntry[] } | undefined;
 
-  function buildRouteEntries() {
+  function buildRouteEntries(version?: string) {
+    if (version !== undefined && routeIndex?.version === version) {
+      return routeIndex.entries;
+    }
+
+    if (routeIndex) {
+      loader.invalidate();
+      loader = createPageLoader(pagesDir);
+    }
     const files = walkFiles(pagesDir);
-    return files
+    const entries = files
       .map((filePath) => toRouteEntry(pagesDir, filePath))
       .filter((entry): entry is RouteEntry => entry !== null)
       .sort((a, b) => {
@@ -521,6 +542,9 @@ export function createFileRouter(options: { pagesDir: string; onData?: RouteData
         }
         return b.segments.length - a.segments.length;
       });
+
+    routeIndex = { version, entries };
+    return entries;
   }
 
   async function renderError(
@@ -536,11 +560,11 @@ export function createFileRouter(options: { pagesDir: string; onData?: RouteData
       payload,
     };
 
-    const layoutModule = fs.existsSync(layoutPath)
-      ? resolveModule<LayoutModule>(layoutPath, pagesDir)
+    const layoutModule = loader.exists(layoutPath)
+      ? loader.resolveModule<LayoutModule>(layoutPath)
       : null;
 
-    if (!fs.existsSync(errorPath)) {
+    if (!loader.exists(errorPath)) {
       const fallback = (
         <main style={{ fontFamily: "system-ui, sans-serif", padding: 24 }}>
           <h1>{statusCode}</h1>
@@ -558,7 +582,7 @@ export function createFileRouter(options: { pagesDir: string; onData?: RouteData
       };
     }
 
-    const errorModule = resolveModule<ErrorModule>(errorPath, pagesDir);
+    const errorModule = loader.resolveModule<ErrorModule>(errorPath);
     const errorNode = await errorModule.default(errorProps);
 
     const layoutHead = layoutModule
@@ -625,7 +649,7 @@ export function createFileRouter(options: { pagesDir: string; onData?: RouteData
     const middlewareNames = normalizeMiddlewareNames(config);
     const requiresNamedMiddleware = middlewareNames.length > 0;
 
-    if (!fs.existsSync(middlewaresPath)) {
+    if (!loader.exists(middlewaresPath)) {
       if (!requiresNamedMiddleware) {
         return context;
       }
@@ -636,9 +660,8 @@ export function createFileRouter(options: { pagesDir: string; onData?: RouteData
       });
     }
 
-    const middlewareModule = resolveModule<{ middlewares?: RouteMiddlewareRegistry }>(
+    const middlewareModule = loader.resolveModule<{ middlewares?: RouteMiddlewareRegistry }>(
       middlewaresPath,
-      pagesDir,
     );
     const registry = middlewareModule.middlewares;
     if (!registry) {
@@ -671,6 +694,7 @@ export function createFileRouter(options: { pagesDir: string; onData?: RouteData
         });
       }
 
+      nextContext.request.signal?.throwIfAborted();
       const middlewareData = await middleware(nextContext);
       nextContext = {
         ...nextContext,
@@ -701,10 +725,11 @@ export function createFileRouter(options: { pagesDir: string; onData?: RouteData
     let activeContext: RouteContext = contextBase;
 
     try {
-      const entries = buildRouteEntries();
+      const entries = buildRouteEntries(input.routeVersion);
       const match = findBestMatch(entries, pathname);
 
       if (!match) {
+        if (input.prefetch) return { statusCode: 204, model: null, head: {}, context: contextBase };
         return renderError(contextBase, 404, "Page not found");
       }
 
@@ -714,14 +739,19 @@ export function createFileRouter(options: { pagesDir: string; onData?: RouteData
       };
       activeContext = context;
 
-      const pageModule = resolveModule<PageModule>(match.entry.filePath, pagesDir);
-      const layoutModule = fs.existsSync(layoutPath)
-        ? resolveModule<LayoutModule>(layoutPath, pagesDir)
+      const pageModule = loader.resolveModule<PageModule>(match.entry.filePath);
+      if (input.prefetch && pageModule.prefetch !== true) {
+        return { statusCode: 204, model: null, head: {}, context };
+      }
+      const layoutModule = loader.exists(layoutPath)
+        ? loader.resolveModule<LayoutModule>(layoutPath)
         : null;
-      const middlewareContext = await resolveMiddlewares(pageModule.middlewares, context);
+      const middlewareContext = await measure(options.onTiming, "middleware", () => resolveMiddlewares(pageModule.middlewares, context));
       activeContext = middlewareContext;
 
-      const pageData = await resolvePageData(pageModule, middlewareContext);
+      context.request.signal?.throwIfAborted();
+      const pageData = await measure(options.onTiming, "data", () => resolvePageData(pageModule, middlewareContext));
+      context.request.signal?.throwIfAborted();
       const pageContext: PageProps = {
         ...middlewareContext,
         data: mergeRouteData(middlewareContext.data, pageData),
@@ -736,7 +766,9 @@ export function createFileRouter(options: { pagesDir: string; onData?: RouteData
       };
       activeContext = eventContext;
 
+      context.request.signal?.throwIfAborted();
       const pageNode = await pageModule.default(eventContext);
+      context.request.signal?.throwIfAborted();
       const layoutHead = layoutModule
         ? await resolveHead(layoutModule, eventContext)
         : undefined;
@@ -761,6 +793,7 @@ export function createFileRouter(options: { pagesDir: string; onData?: RouteData
         context: eventContext,
       };
     } catch (error) {
+      activeContext.request.signal?.throwIfAborted();
       if (isRouteAbort(error)) {
         return renderError(activeContext, error.statusCode, error.message, error.payload);
       }

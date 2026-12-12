@@ -1,6 +1,6 @@
 {
   "name": "@webtypen/webframez-react",
-  "version": "0.0.68",
+  "version": "0.0.69",
   "description": "TypeScript React RSC addition for @webtypen/webframez-core",
   "homepage": "https://webtypen.de/",
   "author": {
@@ -120,11 +120,11 @@
     }
   },
   "devDependencies": {
-    "@webtypen/webframez-core": "0.3.94",
+    "@webtypen/webframez-core": "0.3.112",
     "esbuild": "^0.20.2",
-    "react": "19.1.1",
-    "react-dom": "19.1.1",
-    "react-server-dom-webpack": "19.1.1"
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-server-dom-webpack": "19.3.1"
   },
   "typesVersions": {
     "*": {

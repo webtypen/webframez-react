@@ -49,5 +49,12 @@ test('v2 sends one tree for navigation and errors; v1 stays compatible; initial 
     assert.match(html, /public-page/);
     assert.match(html, /\\"version\\":2/);
     assert.doesNotMatch(html, /contextModel|pageModel|PRIVATE_SENTINEL/);
+
+    fs.mkdirSync(path.join(pages, 'added'));
+    fs.writeFileSync(path.join(pages, 'added/index.js'), 'exports.default = () => "added-page";');
+    fs.writeFileSync(path.join(root, 'react-client-manifest.json'), '{ }');
+    assert.match(await (await fetch(base + '/added')).text(), /added-page/);
+    assert.match(await (await fetch(base + '/rsc?path=/added')).text(), /added-page/);
+
     console.log('TRANSPORT_VERIFIED');
 });

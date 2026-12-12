@@ -8,10 +8,10 @@ type BasenameOption = {
 };
 
 type RouterLike = {
-  push: (href: string) => void;
+  push: (href: string, options?: { prefetch?: "intent" }) => void;
   replace: (href: string) => void;
+  prefetch?: (href: string) => void;
 };
-
 
 function getClientRouter(): RouterLike | null {
   if (typeof window === "undefined") {
@@ -67,13 +67,12 @@ function resolveHref(to: string, basename?: string) {
   }
 
   const trimmed = to.trim();
-  if (isExternal(trimmed) || trimmed.startsWith("#")) {
+  if (isExternal(trimmed) || trimmed.startsWith("#") || trimmed.startsWith("?")) {
     return trimmed;
   }
 
-  const [pathPart, hashPart] = trimmed.split("#", 2);
-  const [pathnamePart, queryPart] = pathPart.split("?", 2);
-  const pathname = withLeadingSlash(pathnamePart || "/");
+  const suffixStart = trimmed.search(/[?#]/);
+  const pathname = withLeadingSlash(suffixStart < 0 ? trimmed : trimmed.slice(0, suffixStart));
   const base = normalizeBase(basename);
 
   let resolvedPath = pathname;
@@ -83,25 +82,38 @@ function resolveHref(to: string, basename?: string) {
     resolvedPath = base;
   }
 
-  const query = queryPart ? `?${queryPart}` : "";
-  const hash = hashPart ? `#${hashPart}` : "";
-  return `${resolvedPath}${query}${hash}`;
+  return suffixStart < 0 ? resolvedPath : resolvedPath + trimmed.slice(suffixStart);
 }
 
 export type LinkProps = Omit<React.AnchorHTMLAttributes<HTMLAnchorElement>, "href"> & {
   to: string;
   basename?: string;
+  /** Opt in only for public, non-personalized pages that also export const prefetch = true. */
+  prefetch?: "intent" | false;
 };
 
-export const Link = React.forwardRef<HTMLAnchorElement, LinkProps>(function Link({ to, basename, onClick, ...rest }, ref) {
+export const Link = React.forwardRef<HTMLAnchorElement, LinkProps>(function Link({ to, basename, prefetch, onClick, ...rest }, ref) {
   const resolvedHref = resolveHref(to, basename ?? getBasename());
   const isServerRender = typeof window === "undefined";
+  const internal = (rest.download == null || rest.download === false) && (!rest.target || rest.target === "_self")
+    && !isExternal(resolvedHref) && !resolvedHref.startsWith("#");
+  const intent = !isServerRender && internal && prefetch === "intent";
 
   return (
     <a
       {...rest}
       ref={ref}
       href={resolvedHref}
+      onPointerEnter={intent ? event => {
+        rest.onPointerEnter?.(event);
+        if (!event.defaultPrevented && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+          getClientRouter()?.prefetch?.(resolvedHref);
+        }
+      } : rest.onPointerEnter}
+      onFocus={intent ? event => {
+        rest.onFocus?.(event);
+        if (!event.defaultPrevented) getClientRouter()?.prefetch?.(resolvedHref);
+      } : rest.onFocus}
       onClick={
         isServerRender
           ? undefined
@@ -113,16 +125,12 @@ export const Link = React.forwardRef<HTMLAnchorElement, LinkProps>(function Link
               if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
                 return;
               }
-              if (rest.download != null && rest.download !== false) return;
-              if (rest.target && rest.target !== "_self") {
-                return;
-              }
-              if (isExternal(resolvedHref)) {
-                return;
-              }
+              if (!internal) return;
 
               event.preventDefault();
-              navigateWithClientRouter(resolvedHref);
+              const router = intent && getClientRouter();
+              if (router) router.push(resolvedHref, { prefetch: "intent" });
+              else navigateWithClientRouter(resolvedHref);
             }
       }
     />
@@ -138,8 +146,7 @@ export function Redirect({ to, basename, replace = true }: RedirectProps) {
   const resolvedHref = resolveHref(to, basename ?? getBasename());
 
   if (typeof window !== "undefined") {
-    const currentHref = `${window.location.pathname}${window.location.search}${window.location.hash}`;
-    if (resolvedHref !== currentHref) {
+    if (new URL(resolvedHref, window.location.href).href !== window.location.href) {
       setTimeout(() => {
         if (isExternal(resolvedHref)) {
           if (replace) {

@@ -1,11 +1,3 @@
-var __require = /* @__PURE__ */ ((x) => typeof require !== "undefined" ? require : typeof Proxy !== "undefined" ? new Proxy(x, {
-  get: (a, b) => (typeof require !== "undefined" ? require : a)[b]
-}) : x)(function(x) {
-  if (typeof require !== "undefined")
-    return require.apply(this, arguments);
-  throw Error('Dynamic require of "' + x + '" is not supported');
-});
-
 // src/report-error.ts
 var reported = /* @__PURE__ */ new WeakMap();
 async function reportRouteError(error, context, hook) {
@@ -32,6 +24,24 @@ async function reportRouteError(error, context, hook) {
     console.error("[webframez-react] Could not report render error", reportError);
   }
   console.error("[webframez-react] Render failed", error);
+}
+
+// src/timing.ts
+async function measure(hook, phase, work) {
+  if (!hook)
+    return work();
+  const start = performance.now();
+  try {
+    return await work();
+  } finally {
+    try {
+      const notified = hook({ phase, durationMs: performance.now() - start });
+      if (notified)
+        void Promise.resolve(notified).catch(() => {
+        });
+    } catch {
+    }
+  }
 }
 
 // src/file-router.tsx
@@ -248,7 +258,7 @@ function walkFiles(dir) {
       const fullPath = path.join(current, entry.name);
       if (entry.isDirectory()) {
         stack.push(fullPath);
-      } else if (entry.isFile()) {
+      } else if (entry.isFile() && entry.name === "index.js") {
         result.push(fullPath);
       }
     }
@@ -257,9 +267,16 @@ function walkFiles(dir) {
 }
 function readSearchParams(urlSearchParams) {
   const output = {};
-  for (const key of urlSearchParams.keys()) {
-    const values = urlSearchParams.getAll(key);
-    output[key] = values.length <= 1 ? values[0] ?? "" : values;
+  for (const [key, value] of urlSearchParams) {
+    if (!Object.hasOwn(output, key)) {
+      Object.defineProperty(output, key, { value, enumerable: true, writable: true, configurable: true });
+    } else {
+      const current = output[key];
+      if (Array.isArray(current))
+        current.push(value);
+      else
+        output[key] = [current, value];
+    }
   }
   return output;
 }
@@ -316,8 +333,7 @@ function toRouteEntry(pagesDir, filePath) {
     catchAllCount
   };
 }
-function matchRoute(entry, pathname) {
-  const targetSegments = splitSegments(pathname);
+function matchRoute(entry, targetSegments) {
   const params = {};
   for (let index = 0; index < entry.segments.length; index += 1) {
     const routeSegment = entry.segments[index];
@@ -457,26 +473,40 @@ function renderHeadToString(head) {
   }
   return tags.join("\n");
 }
-function clearModuleCache(modulePath, rootDir, visited = /* @__PURE__ */ new Set()) {
-  const resolvedPath = __require.resolve(modulePath);
-  if (visited.has(resolvedPath)) {
-    return;
+function createPageLoader(pagesDir) {
+  const parent = path.resolve(pagesDir, "__webframez_pages__.cjs");
+  const load = Module.createRequire(parent);
+  const loaded = /* @__PURE__ */ new Map();
+  const files = /* @__PURE__ */ new Map();
+  const root = (fs.existsSync(pagesDir) ? fs.realpathSync(pagesDir) : path.resolve(pagesDir)) + path.sep;
+  function exists(filename) {
+    if (!files.has(filename))
+      files.set(filename, fs.existsSync(filename));
+    return files.get(filename);
   }
-  visited.add(resolvedPath);
-  const cachedModule = __require.cache[resolvedPath];
-  if (!cachedModule) {
-    return;
+  function resolveModule(filename) {
+    if (!loaded.has(filename))
+      loaded.set(filename, load(path.resolve(filename)));
+    return loaded.get(filename);
   }
-  for (const child of cachedModule.children) {
-    if (child.id.startsWith(rootDir)) {
-      clearModuleCache(child.id, rootDir, visited);
+  function invalidate() {
+    const seen = /* @__PURE__ */ new Set();
+    function visit(entry) {
+      if (!entry || seen.has(entry) || !entry.filename.startsWith(root))
+        return;
+      seen.add(entry);
+      for (const child of entry.children)
+        visit(child);
+      if (load.cache[entry.filename] === entry)
+        delete load.cache[entry.filename];
     }
+    for (const filename of loaded.keys()) {
+      const relative = path.relative(pagesDir, filename);
+      visit(load.cache[path.join(root, relative)] ?? load.cache[path.resolve(filename)]);
+    }
+    loaded.clear();
   }
-  delete __require.cache[resolvedPath];
-}
-function resolveModule(modulePath, rootDir) {
-  clearModuleCache(modulePath, rootDir);
-  return __require(modulePath);
+  return { resolveModule, invalidate, exists };
 }
 async function resolveHead(candidate, context) {
   if (!candidate.Head) {
@@ -491,23 +521,14 @@ async function resolvePageData(candidate, context) {
   return candidate.Data(context);
 }
 function findBestMatch(entries, pathname) {
-  const matches = [];
+  const targetSegments = splitSegments(pathname);
   for (const entry of entries) {
-    const params = matchRoute(entry, pathname);
+    const params = matchRoute(entry, targetSegments);
     if (params) {
-      matches.push({ entry, params });
+      return { entry, params };
     }
   }
-  matches.sort((a, b) => {
-    if (b.entry.staticCount !== a.entry.staticCount) {
-      return b.entry.staticCount - a.entry.staticCount;
-    }
-    if (a.entry.catchAllCount !== b.entry.catchAllCount) {
-      return a.entry.catchAllCount - b.entry.catchAllCount;
-    }
-    return b.entry.segments.length - a.entry.segments.length;
-  });
-  return matches[0] ?? null;
+  return null;
 }
 function normalizeAbortStatus(value) {
   if (typeof value !== "number" || !Number.isFinite(value)) {
@@ -544,9 +565,18 @@ function createFileRouter(options) {
   const layoutPath = path.join(pagesDir, "layout.js");
   const errorPath = path.join(pagesDir, "errors.js");
   const middlewaresPath = path.join(pagesDir, "middlewares.js");
-  function buildRouteEntries() {
+  let loader = createPageLoader(pagesDir);
+  let routeIndex;
+  function buildRouteEntries(version) {
+    if (version !== void 0 && routeIndex?.version === version) {
+      return routeIndex.entries;
+    }
+    if (routeIndex) {
+      loader.invalidate();
+      loader = createPageLoader(pagesDir);
+    }
     const files = walkFiles(pagesDir);
-    return files.map((filePath) => toRouteEntry(pagesDir, filePath)).filter((entry) => entry !== null).sort((a, b) => {
+    const entries = files.map((filePath) => toRouteEntry(pagesDir, filePath)).filter((entry) => entry !== null).sort((a, b) => {
       if (b.staticCount !== a.staticCount) {
         return b.staticCount - a.staticCount;
       }
@@ -555,6 +585,8 @@ function createFileRouter(options) {
       }
       return b.segments.length - a.segments.length;
     });
+    routeIndex = { version, entries };
+    return entries;
   }
   async function renderError(context, statusCode, message, payload) {
     const errorProps = {
@@ -563,8 +595,8 @@ function createFileRouter(options) {
       message,
       payload
     };
-    const layoutModule = fs.existsSync(layoutPath) ? resolveModule(layoutPath, pagesDir) : null;
-    if (!fs.existsSync(errorPath)) {
+    const layoutModule = loader.exists(layoutPath) ? loader.resolveModule(layoutPath) : null;
+    if (!loader.exists(errorPath)) {
       const fallback = /* @__PURE__ */ jsxs("main", { style: { fontFamily: "system-ui, sans-serif", padding: 24 }, children: [
         /* @__PURE__ */ jsx("h1", { children: statusCode }),
         /* @__PURE__ */ jsx("p", { children: message })
@@ -578,7 +610,7 @@ function createFileRouter(options) {
         context: errorProps
       };
     }
-    const errorModule = resolveModule(errorPath, pagesDir);
+    const errorModule = loader.resolveModule(errorPath);
     const errorNode = await errorModule.default(errorProps);
     const layoutHead = layoutModule ? await resolveHead(layoutModule, context) : void 0;
     const errorHead = await resolveHead(errorModule, errorProps);
@@ -622,7 +654,7 @@ function createFileRouter(options) {
   async function resolveMiddlewares(config, context) {
     const middlewareNames = normalizeMiddlewareNames(config);
     const requiresNamedMiddleware = middlewareNames.length > 0;
-    if (!fs.existsSync(middlewaresPath)) {
+    if (!loader.exists(middlewaresPath)) {
       if (!requiresNamedMiddleware) {
         return context;
       }
@@ -631,9 +663,8 @@ function createFileRouter(options) {
         message: `Invalid middleware '${middlewareNames[0]}'`
       });
     }
-    const middlewareModule = resolveModule(
-      middlewaresPath,
-      pagesDir
+    const middlewareModule = loader.resolveModule(
+      middlewaresPath
     );
     const registry = middlewareModule.middlewares;
     if (!registry) {
@@ -658,6 +689,7 @@ function createFileRouter(options) {
           message: `Invalid middleware '${middlewareName}'`
         });
       }
+      nextContext.request.signal?.throwIfAborted();
       const middlewareData = await middleware(nextContext);
       nextContext = {
         ...nextContext,
@@ -685,9 +717,11 @@ function createFileRouter(options) {
     };
     let activeContext = contextBase;
     try {
-      const entries = buildRouteEntries();
+      const entries = buildRouteEntries(input.routeVersion);
       const match = findBestMatch(entries, pathname);
       if (!match) {
+        if (input.prefetch)
+          return { statusCode: 204, model: null, head: {}, context: contextBase };
         return renderError(contextBase, 404, "Page not found");
       }
       const context = {
@@ -695,11 +729,16 @@ function createFileRouter(options) {
         params: match.params
       };
       activeContext = context;
-      const pageModule = resolveModule(match.entry.filePath, pagesDir);
-      const layoutModule = fs.existsSync(layoutPath) ? resolveModule(layoutPath, pagesDir) : null;
-      const middlewareContext = await resolveMiddlewares(pageModule.middlewares, context);
+      const pageModule = loader.resolveModule(match.entry.filePath);
+      if (input.prefetch && pageModule.prefetch !== true) {
+        return { statusCode: 204, model: null, head: {}, context };
+      }
+      const layoutModule = loader.exists(layoutPath) ? loader.resolveModule(layoutPath) : null;
+      const middlewareContext = await measure(options.onTiming, "middleware", () => resolveMiddlewares(pageModule.middlewares, context));
       activeContext = middlewareContext;
-      const pageData = await resolvePageData(pageModule, middlewareContext);
+      context.request.signal?.throwIfAborted();
+      const pageData = await measure(options.onTiming, "data", () => resolvePageData(pageModule, middlewareContext));
+      context.request.signal?.throwIfAborted();
       const pageContext = {
         ...middlewareContext,
         data: mergeRouteData(middlewareContext.data, pageData)
@@ -711,7 +750,9 @@ function createFileRouter(options) {
         data: mergeRouteData(pageContext.data, onDataResult)
       };
       activeContext = eventContext;
+      context.request.signal?.throwIfAborted();
       const pageNode = await pageModule.default(eventContext);
+      context.request.signal?.throwIfAborted();
       const layoutHead = layoutModule ? await resolveHead(layoutModule, eventContext) : void 0;
       const pageHead = await resolveHead(pageModule, eventContext);
       const layoutNode = layoutModule ? await layoutModule.default(eventContext) : null;
@@ -726,6 +767,7 @@ function createFileRouter(options) {
         context: eventContext
       };
     } catch (error) {
+      activeContext.request.signal?.throwIfAborted();
       if (isRouteAbort(error)) {
         return renderError(activeContext, error.statusCode, error.message, error.payload);
       }

@@ -131,12 +131,11 @@ function resolveHref(to, basename) {
     return "/";
   }
   const trimmed = to.trim();
-  if (isExternal(trimmed) || trimmed.startsWith("#")) {
+  if (isExternal(trimmed) || trimmed.startsWith("#") || trimmed.startsWith("?")) {
     return trimmed;
   }
-  const [pathPart, hashPart] = trimmed.split("#", 2);
-  const [pathnamePart, queryPart] = pathPart.split("?", 2);
-  const pathname = withLeadingSlash(pathnamePart || "/");
+  const suffixStart = trimmed.search(/[?#]/);
+  const pathname = withLeadingSlash(suffixStart < 0 ? trimmed : trimmed.slice(0, suffixStart));
   const base = normalizeBase(basename);
   let resolvedPath = pathname;
   if (base && pathname !== "/" && !pathname.startsWith(`${base}/`) && pathname !== base) {
@@ -144,19 +143,30 @@ function resolveHref(to, basename) {
   } else if (base && pathname === "/") {
     resolvedPath = base;
   }
-  const query = queryPart ? `?${queryPart}` : "";
-  const hash = hashPart ? `#${hashPart}` : "";
-  return `${resolvedPath}${query}${hash}`;
+  return suffixStart < 0 ? resolvedPath : resolvedPath + trimmed.slice(suffixStart);
 }
-var Link = React.forwardRef(function Link2({ to, basename, onClick, ...rest }, ref) {
+var Link = React.forwardRef(function Link2({ to, basename, prefetch, onClick, ...rest }, ref) {
   const resolvedHref = resolveHref(to, basename ?? (0, import_routing.getBasename)());
   const isServerRender = typeof window === "undefined";
+  const internal = (rest.download == null || rest.download === false) && (!rest.target || rest.target === "_self") && !isExternal(resolvedHref) && !resolvedHref.startsWith("#");
+  const intent = !isServerRender && internal && prefetch === "intent";
   return /* @__PURE__ */ jsx(
     "a",
     {
       ...rest,
       ref,
       href: resolvedHref,
+      onPointerEnter: intent ? (event) => {
+        rest.onPointerEnter?.(event);
+        if (!event.defaultPrevented && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+          getClientRouter()?.prefetch?.(resolvedHref);
+        }
+      } : rest.onPointerEnter,
+      onFocus: intent ? (event) => {
+        rest.onFocus?.(event);
+        if (!event.defaultPrevented)
+          getClientRouter()?.prefetch?.(resolvedHref);
+      } : rest.onFocus,
       onClick: isServerRender ? void 0 : (event) => {
         onClick?.(event);
         if (event.defaultPrevented) {
@@ -165,16 +175,14 @@ var Link = React.forwardRef(function Link2({ to, basename, onClick, ...rest }, r
         if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
           return;
         }
-        if (rest.download != null && rest.download !== false)
+        if (!internal)
           return;
-        if (rest.target && rest.target !== "_self") {
-          return;
-        }
-        if (isExternal(resolvedHref)) {
-          return;
-        }
         event.preventDefault();
-        navigateWithClientRouter(resolvedHref);
+        const router = intent && getClientRouter();
+        if (router)
+          router.push(resolvedHref, { prefetch: "intent" });
+        else
+          navigateWithClientRouter(resolvedHref);
       }
     }
   );
@@ -182,8 +190,7 @@ var Link = React.forwardRef(function Link2({ to, basename, onClick, ...rest }, r
 function Redirect({ to, basename, replace = true }) {
   const resolvedHref = resolveHref(to, basename ?? (0, import_routing.getBasename)());
   if (typeof window !== "undefined") {
-    const currentHref = `${window.location.pathname}${window.location.search}${window.location.hash}`;
-    if (resolvedHref !== currentHref) {
+    if (new URL(resolvedHref, window.location.href).href !== window.location.href) {
       setTimeout(() => {
         if (isExternal(resolvedHref)) {
           if (replace) {

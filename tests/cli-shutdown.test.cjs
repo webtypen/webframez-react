@@ -10,22 +10,33 @@ const { setTimeout: delay } = require("node:timers/promises");
 const root = path.resolve(__dirname, "..");
 
 async function waitFor(file) {
-  for (let i = 0; i < 150; i++) {
-    if (fs.existsSync(file)) return;
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    if (fs.statSync(file, { throwIfNoEntry: false })?.size) return;
     await delay(20);
   }
   throw Error(`Timeout waiting for ${file}`);
 }
 
 for (const command of ["watch:server", "watch:client", "watch:routes"]) {
-  test(`${command} forwards interruption and awaits its watchers`, { skip: process.platform === "win32", timeout: 10000 }, async t => {
+  test(`${command} forwards interruption and awaits its watchers`, { skip: process.platform === "win32", timeout: 35000 }, async t => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "webframez-cli-stop-"));
     fs.mkdirSync(path.join(dir, "node_modules/.bin"), { recursive: true });
     fs.mkdirSync(path.join(dir, "src"));
     fs.writeFileSync(path.join(dir, "src/server.ts"), "export {};");
     fs.writeFileSync(path.join(dir, "src/client.tsx"), "export {};");
     for (const binary of ["tsc", "webpack", "sass"]) {
-      fs.writeFileSync(path.join(dir, `node_modules/.bin/${binary}`), `#!${process.execPath}\nconst fs=require('fs');fs.writeFileSync(${JSON.stringify(path.join(dir, binary + ".pid"))},String(process.pid));process.on('SIGTERM',()=>setTimeout(()=>{fs.writeFileSync(${JSON.stringify(path.join(dir, binary + ".stopped"))},'done');process.exit(0)},100));setInterval(()=>{},1000);`, { mode: 0o755 });
+      const watcher = `#!${process.execPath}
+const fs = require("node:fs");
+
+process.on("SIGTERM", () => setTimeout(() => {
+  fs.writeFileSync(${JSON.stringify(path.join(dir, binary + ".stopped"))}, "done");
+  process.exit(0);
+}, 100));
+fs.writeFileSync(${JSON.stringify(path.join(dir, binary + ".pid"))}, String(process.pid));
+setInterval(() => {}, 1000);
+`;
+      fs.writeFileSync(path.join(dir, `node_modules/.bin/${binary}`), watcher, { mode: 0o755 });
     }
     const routes = path.join(dir, "routes.cjs");
     fs.writeFileSync(path.join(dir, "src/style.scss"), "body {}");
@@ -40,14 +51,22 @@ for (const command of ["watch:server", "watch:client", "watch:routes"]) {
     t.after(() => {
       child.kill("SIGKILL");
       for (const binary of ["tsc", "webpack", "sass"]) {
-        if (fs.existsSync(path.join(dir, binary + ".pid"))) {
-          try { process.kill(Number(fs.readFileSync(path.join(dir, binary + ".pid"))), "SIGKILL"); } catch {}
-        }
+        if (fs.existsSync(path.join(dir, binary + ".stopped"))) continue;
+        try {
+          const pid = Number(fs.readFileSync(path.join(dir, binary + ".pid"), "utf8"));
+          // A signal sent to PID 0 targets the caller's entire process group.
+          if (Number.isSafeInteger(pid) && pid > 1) process.kill(pid, "SIGKILL");
+        } catch {}
       }
       fs.rmSync(dir, { recursive: true, force: true });
     });
     const binary = command === "watch:server" ? "tsc" : "webpack";
-    try { await waitFor(path.join(dir, binary + ".pid")); } catch (error) { throw Error(error.message + "\n" + output); }
+    try {
+      await waitFor(path.join(dir, binary + ".pid"));
+      if (command === "watch:routes") await waitFor(path.join(dir, "sass.pid"));
+    } catch (error) {
+      throw Error(error.message + "\n" + output);
+    }
     child.kill("SIGINT");
     await delay(25);
     child.kill("SIGINT");

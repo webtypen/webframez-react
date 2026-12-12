@@ -33,6 +33,7 @@ app.boot({
 
     ReactRoute.renderReact("/react", {
       distRootDir,
+      pagesDir: path.join(distRootDir, "pages"),
     });
   },
   onBoot: () => {

@@ -1,5 +1,5 @@
 import { appPath, getBasename } from "./paths";
-import type { CreateNodeHandlerOptions } from "./http"; // @ts-ignore
+import type { CreateNodeHandlerOptions, CreateNodeHandlerRoutingOptions } from "./http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import { createNodeRequestHandler } from "./http";
@@ -156,8 +156,8 @@ function runtimeRoutePaths(
     assetsPrefix: options.assetsPrefix !== undefined ? appPath(options.assetsPrefix, basename) : `${basePath}/assets/`,
     rscPath: options.rscPath !== undefined ? appPath(options.rscPath, basename) : `${basePath}/rsc`,
     clientScriptUrl: options.clientScriptUrl !== undefined ? appPath(options.clientScriptUrl, basename) : `${basePath}/assets/client.js`,
-    ...(typeof options.liveReloadPath === "string" ? { liveReloadPath: appPath(options.liveReloadPath, basename) } : {}),
-  };
+    liveReloadPath: typeof options.liveReloadPath === "string" ? appPath(options.liveReloadPath, basename) : options.liveReloadPath,
+  } as CreateNodeHandlerRoutingOptions;
 }
 
 async function waitForResponseFinish(res: ServerResponse) {
@@ -383,7 +383,10 @@ export function resolveWebframezReactRouteOptions(
     styleSrcPath: options.styleSrcPath
       ? resolveFromProjectRoot(options.styleSrcPath)
       : defaults.styleSrcPath,
-    liveReloadPath: typeof options.liveReloadPath === "string" ? appPath(options.liveReloadPath) : options.liveReloadPath,
+    onTiming: options.onTiming,
+    streaming: options.streaming,
+    ssrWorkers: options.ssrWorkers,
+    auth: options.auth,
     onData: options.onData,
     onError: options.onError,
   };

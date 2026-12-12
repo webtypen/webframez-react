@@ -34,15 +34,20 @@ exports.default = function Layout({children}) {
  React.useEffect(()=>{window.mounts=(window.mounts||0)+1;window.testRouter=router;},[]);
  return React.createElement('main',null,
   React.createElement('input',{id:'layout-input',defaultValue:''}),
-  ...['/','/two','/slow','/denied','/broken','/redirect'].map(href=>React.createElement(Link,{key:href,to:href,id:'link-'+href.slice(1)},href||'home')),
+  React.createElement(Link,{id:'fragment',to:'#layout-input',prefetch:'intent'},'Jump to field'),
+  React.createElement(Link,{id:'query',to:'?next=/a?x=3#t#2',prefetch:'intent'},'Nested URL'),
+  React.createElement(Link,{id:'with-path',to:'/two?next=/a?x=3#t#2'},'Complete path'),
+  ...['/','/two','/slow','/denied','/broken','/redirect'].map(href=>React.createElement(Link,{key:href,to:href,id:'link-'+href.slice(1),prefetch:href==='/two'?'intent':false},href||'home')),
   React.createElement('button',{id:'refresh',onClick:()=>router.refresh()},'Refresh'),
   React.createElement('button',{id:'context',onClick:()=>router.refreshContext()},'Context'),
   children);
 };`);
     fs.writeFileSync(path.join(pages,'layout.js'),`const React=require('react');const {RouteChildren}=require(${JSON.stringify(routerPath)});const Layout=require('./LayoutClient').default;
+exports.Head=()=>({scripts:[{async:true,defer:true,content:'window.executions=(window.executions||0)+1'}]});
 exports.default=({searchParams})=>React.createElement(Layout,{key:searchParams.account||'a'},React.createElement(RouteChildren));`);
     for(const name of ['two','slow','denied','broken','redirect','chunk'])fs.mkdirSync(path.join(pages,name));
     for (const name of ['index','two','slow']) fs.writeFileSync(path.join(pages,name==='index'?'index.js':name+'/index.js'), `const React=require('react');exports.Data=async()=>{${name==='slow'?'await new Promise(r=>setTimeout(r,500));':''}};exports.default=()=>React.createElement('h1',null,${JSON.stringify(name)});`);
+    fs.appendFileSync(path.join(pages,'two/index.js'), 'exports.prefetch=true;');
     fs.writeFileSync(path.join(pages,'denied/index.js'),'exports.default=({abort})=>abort({status:403});');
     fs.writeFileSync(path.join(pages,'broken/index.js'),'exports.default=()=>{throw new Error("PRIVATE_SENTINEL")};');
     fs.writeFileSync(path.join(pages,'errors.js'),'const React=require("react");exports.default=({statusCode})=>React.createElement("h1",null,"Error "+statusCode);');
@@ -55,7 +60,7 @@ exports.default=({searchParams})=>React.createElement(Layout,{key:searchParams.a
     const compiler=webpack({...config,cache:false,resolve:{...config.resolve,alias:{...config.resolve.alias,[clientPath.replace(/\.js$/, ".cjs")]:clientPath,[navPath.replace(/\.js$/, ".cjs")]:navPath}},module:{rules:[]}});
     await new Promise((resolve,reject)=>compiler.run((error,stats)=>error||stats.hasErrors()?reject(error||new Error(stats.toString({all:false,errors:true}))):resolve()));
     await new Promise(resolve=>compiler.close(resolve));process.chdir(previousCwd);
-    fs.writeFileSync(path.join(root,'server.cjs'),`require(${JSON.stringify(path.join(pkg,'register.cjs'))});const http=require('node:http');const {createNodeRequestHandler}=require(${JSON.stringify(path.join(pkg,'dist/http.cjs'))});const handler=createNodeRequestHandler({distRootDir:${JSON.stringify(out)},pagesDir:${JSON.stringify(pages)},liveReloadPath:false,onError:()=>true});const server=http.createServer((req,res)=>handler(req,res).catch(e=>{console.error(e);res.statusCode=500;res.end('failed')}));server.listen(0,'127.0.0.1',()=>process.send(server.address().port));`);
+    fs.writeFileSync(path.join(root,'server.cjs'),`require(${JSON.stringify(path.join(pkg,'register.cjs'))});const http=require('node:http');const {createNodeRequestHandler}=require(${JSON.stringify(path.join(pkg,'dist/http.cjs'))});const handler=createNodeRequestHandler({distRootDir:${JSON.stringify(out)},pagesDir:${JSON.stringify(pages)},streaming:process.env.WEBFRAMEZ_TEST_STREAMING==="1",liveReloadPath:false,onError:()=>true});const server=http.createServer((req,res)=>handler(req,res).catch(e=>{console.error(e);res.statusCode=500;res.end('failed')}));server.listen(0,'127.0.0.1',()=>process.send(server.address().port));`);
     let browser,server;
     try {
         server=fork(path.join(root,'server.cjs'),[],{cwd:root,execArgv:['--conditions=react-server'],env:{...process.env,NODE_ENV:'production'},stdio:['ignore','pipe','pipe','ipc']});
@@ -66,12 +71,60 @@ exports.default=({searchParams})=>React.createElement(Layout,{key:searchParams.a
         page.on('pageerror',error=>{errors.push(String(error));console.error('BROWSER',String(error));});page.on('console',message=>{if(message.type()==='error')console.error(message.text())});page.on('request',req=>requests.push(req.url()));page.on('response',response=>{if(response.status()>=400)console.log('HTTP',response.status(),response.url())});
         console.log('STEP initial');await page.goto(`http://127.0.0.1:${port}/`);await page.waitForFunction(()=>window.mounts===1);
         assert.equal(await page.$eval('h1',el=>el.textContent),'index');
+        assert.equal(await page.evaluate(() => window.executions), 1, 'Hydration preserves the existing script');
+        assert.equal(await page.$eval('#with-path', el => el.getAttribute('href')), '/two?next=/a?x=3#t#2');
+        const nativeClicks = await page.$eval('#link-two', link => {
+            const prevented = [];
+            for (const options of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { button: 1 }]) {
+                document.addEventListener('click', event => {
+                    prevented.push(event.defaultPrevented);
+                    event.preventDefault();
+                }, { once: true });
+                link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...options }));
+            }
+            return prevented;
+        });
+        assert.deepEqual(nativeClicks, [false, false, false, false]);
         await page.type('#layout-input','keep me');
+        const countFlights = () => requests.filter(url => url.includes('/rsc?')).length;
+        const beforeIntent = countFlights();
+        const intent = page.waitForResponse(response => response.request().headers()['x-webframez-prefetch'] === 'intent');
+        await page.hover('#link-two');
+        assert.equal((await intent).headers()['x-webframez-prefetch'], 'public');
+        assert.equal(await page.$eval('h1', el => el.textContent), 'index');
+        assert.equal(await page.$eval('#root', el => el.hasAttribute('aria-busy')), false);
         console.log('STEP link');await page.click('#link-two');await page.waitForFunction(()=>document.querySelector('h1')?.textContent==='two');
+        assert.equal(countFlights(), beforeIntent + 1, 'Hover, focus and click share the same public response');
         console.log('STEP refresh');for (const id of ['refresh','context']) {await page.click('#'+id);await page.waitForFunction(()=>!document.getElementById('root').hasAttribute('aria-busy'));}
         assert.equal(await page.$eval('#layout-input',el=>el.value),'keep me');assert.equal(await page.evaluate(()=>window.mounts),1);
         console.log('STEP back');await page.goBack();await page.waitForFunction(()=>document.querySelector('h1')?.textContent==='index');
         await page.goForward();await page.waitForFunction(()=>document.querySelector('h1')?.textContent==='two');
+        const beforeFragment = countFlights();
+        await page.click('#fragment');
+        await page.waitForFunction(() => location.hash === '#layout-input');
+        assert.equal(new URL(page.url()).pathname, '/two');
+        await page.goBack();
+        await page.waitForFunction(() => location.hash === '');
+        await page.focus('#query');
+        await page.keyboard.press('Enter');
+        await page.waitForFunction(() => location.search === '?next=/a?x=3' && location.hash === '#t#2');
+        assert.equal(new URL(page.url()).pathname, '/two');
+        assert.equal(countFlights(), beforeFragment + 1, 'Only the changed query triggers a request');
+        assert.equal(await page.evaluate(() => window.executions), 1, 'Navigation preserves async and defer scripts');
+        const beforeMutation = countFlights();
+        const speculative = page.waitForResponse(response => response.request().headers()['x-webframez-prefetch'] === 'intent');
+        await page.focus('#link-two');
+        assert.equal((await speculative).headers()['x-webframez-prefetch'], 'public');
+        await page.evaluate(() => {
+            const form = document.body.appendChild(document.createElement('form'));
+            form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+            form.remove();
+        });
+        const fresh = page.waitForRequest(request => request.url().includes('/rsc?'));
+        await page.keyboard.press('Enter');
+        assert.equal((await fresh).headers()['x-webframez-prefetch'], undefined);
+        await page.waitForFunction(() => location.pathname === '/two' && !location.search);
+        assert.equal(countFlights(), beforeMutation + 2, 'Form submission invalidates the prefetched response');
         await page.evaluate(()=>{window.testRouter.push('/slow');setTimeout(()=>window.testRouter.push('/'),30);});
         await page.waitForFunction(()=>document.querySelector('h1')?.textContent==='index');
         await new Promise(resolve=>setTimeout(resolve,700));assert.equal(await page.$eval('h1',el=>el.textContent),'index');

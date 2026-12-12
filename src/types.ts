@@ -5,7 +5,13 @@ export type RouteParams = Record<string, string | string[]>;
 export type RouteSearchParams = Record<string, string | string[]>;
 export type RouteRequestHeaders = Record<string, string | string[] | undefined>;
 
+export type RenderTimingPhase = "route" | "middleware" | "data" | "flight" | "html";
+export type RenderTimingHook = (sample: { phase: RenderTimingPhase; durationMs: number }) => void | Promise<void>;
+
 export type RouteRequestContext = {
+  /** Available in the HTTP runtime. These fields are never serialized. */
+  signal?: AbortSignal;
+  memo?: <T>(key: string, load: () => T | Promise<T>) => Promise<T>;
   /** Server-only values, omitted from client payloads. */
   auth?: AuthContext | null;
   req?: Request;
@@ -129,6 +135,8 @@ export type PageModule<TData = any> = {
   Head?: HeadResolver<PageProps<TData>>;
   Data?: PageDataResolver<TData>;
   middlewares?: RouteMiddlewareConfig;
+  /** Public, credential-independent page. Allow explicit intent prefetch. */
+  prefetch?: boolean;
 };
 
 export type LayoutModule = {

@@ -66,15 +66,19 @@ test('initial HTML uses the same model slot as the client loader fragment for st
  const React = require('react');
  const { renderToString } = require('react-dom/server');
  const source = readFileSync(path.join(__dirname, '../src/http.ts'), 'utf8');
- const start = source.indexOf('async function renderHtmlFromFlightData(');
- const end = source.indexOf('\nprocess.on("message"', start + 1);
+ const start = source.indexOf('async function render(job, moduleMap)');
+ const end = source.indexOf('\nfunction finish(job, reply)', start + 1);
  function Field() { const id = React.useId(); return React.createElement('label',{htmlFor:id},React.createElement('input',{id})); }
  const model = React.createElement(Field);
- const renderInitial = vm.runInNewContext(source.slice(start,end)+'\nrenderHtmlFromFlightData', {
-  React, require, globalThis:{}, decodeFlightPayloadFromString:async()=>({model}), renderHtml:async(tree)=>renderToString(tree),
+ const job = { id: 1 };
+ const renderInitial = vm.runInNewContext(source.slice(start,end)+'\nrender', {
+  React, jobs: new Map([[job.id, job]]),
+  reactServerDomClientNode: { createFromNodeStream: async () => ({ model }) },
+  routingContext: { run: (_basename, render) => render() },
+  renderHtml: async tree => renderToString(tree),
  });
  const expected = renderToString(React.createElement(React.Fragment,null,null,model));
- assert.equal(await renderInitial('',{}), expected);
+ assert.equal(await renderInitial(job, {}), expected);
  assert.notEqual(expected, renderToString(model));
 });
 

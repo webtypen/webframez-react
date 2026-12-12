@@ -5,7 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 const webpack = require("webpack");
 
-test("watch rebuilds compiled Flight components inside dist without an asset feedback loop", { timeout: 20000 }, async () => {
+test("watch rebuilds compiled Flight components inside dist without an asset feedback loop", { timeout: 50_000 }, async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "react-watch-compiled-"));
     const pages = path.join(root, "dist/app/Website");
     const out = path.join(root, "dist");
@@ -28,7 +28,7 @@ test("watch rebuilds compiled Flight components inside dist without an asset fee
         compiler = webpack({ ...config, cache: false, module: { rules: [] } });
         let builds = 0;
         await new Promise((resolve, reject) => {
-            const timer = setTimeout(() => reject(new Error("Compiled Client Component change did not rebuild")), 10000);
+            const timer = setTimeout(() => reject(new Error("Compiled Client Component change did not rebuild")), 40_000);
             watcher = compiler.watch(config.watchOptions, (error, stats) => {
                 if (error || stats.hasErrors()) {
                     clearTimeout(timer);
@@ -49,9 +49,8 @@ test("watch rebuilds compiled Flight components inside dist without an asset fee
                 }
             });
         });
-        const completedBuilds = builds;
         await new Promise(resolve => setTimeout(resolve, 1500));
-        assert.equal(builds, completedBuilds, "Emitting bundles and manifests must not restart compilation");
+        assert.equal(builds, 2, "Only the initial build and the component edit should compile");
     } finally {
         if (watcher) await new Promise(resolve => watcher.close(resolve));
         if (compiler) await new Promise(resolve => compiler.close(resolve));

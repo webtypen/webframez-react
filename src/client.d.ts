@@ -1,4 +1,4 @@
-import type { AuthClientOptions } from "@webtypen/webframez-core/auth-client";
+import type { AuthClientOptions } from "@webtypen/webframez-core/auth-client.js";
 import type { Root } from "react-dom/client";
 
 export type ClientOptions = {
@@ -8,10 +8,14 @@ export type ClientOptions = {
 };
 
 export type RouterClient = {
-  push: (href: string) => void;
+  push: (href: string, options?: { prefetch?: "intent" }) => void;
   replace: (href: string) => void;
   refresh: () => void;
   refreshContext: () => void;
+  /** Start one anonymous public-page request for a later push(href, { prefetch: "intent" }). */
+  prefetch?: (href: string) => void;
+  /** Discard public-page data after a mutation. Refresh and navigation invalidate it automatically. */
+  invalidatePrefetch?: () => void;
 };
 
 export type CookieOptions = {
@@ -31,7 +35,9 @@ export type CookieClient = {
 };
 
 export function mountWebframezClient(options?: ClientOptions): Root;
+
 export function useRouter(): RouterClient;
+
 export function useCookie(): CookieClient;
 
 export { useAuth } from "@webtypen/webframez-react/auth";

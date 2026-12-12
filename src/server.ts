@@ -1,8 +1,6 @@
-import path from "node:path";
-import { Readable, Writable } from "node:stream";
-import { createRequire } from "node:module";
+import { isUtf8 } from "node:buffer";
+import { Writable } from "node:stream";
 import { renderToPipeableStream } from "react-server-dom-webpack/server";
-import * as reactServerDomClientNode from "react-server-dom-webpack/client.node";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ClientNavigationPayload, CreateHtmlShellOptions, SendRSCOptions } from "./types";
 
@@ -11,6 +9,11 @@ function defaultOnError(err: unknown) {
 }
 
 export function createHTMLShell(options: CreateHtmlShellOptions = {}) {
+  const { start, end } = createShellParts(options);
+  return start + (options.rootHtml ?? "") + end;
+}
+
+export function createShellParts(options: CreateHtmlShellOptions) {
   const {
     title = "RSC App",
     rscEndpoint = "/rsc",
@@ -20,7 +23,6 @@ export function createHTMLShell(options: CreateHtmlShellOptions = {}) {
     bodyClassName = "",
     bodyStartHtml = "",
     bodyEndHtml = "",
-    rootHtml = "",
     initialFlightData = "",
     basename = "",
     routeBasePath = "",
@@ -71,7 +73,7 @@ export function createHTMLShell(options: CreateHtmlShellOptions = {}) {
 </script>`
       : "";
 
-  return `<!doctype html>
+  const start = `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8" />
@@ -81,7 +83,8 @@ export function createHTMLShell(options: CreateHtmlShellOptions = {}) {
   </head>
   <body${bodyClassName ? ` class="${bodyClassName.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}"` : ""}>
     ${bodyStartHtml}
-    <div id="root">${rootHtml}</div>
+    <div id="root">`;
+  const end = `</div>
     ${bodyEndHtml}
     <script>window.__RSC_ENDPOINT = "${rscEndpoint}";</script>
     <script>window.__RSC_BASENAME = "${basename}";</script>
@@ -92,150 +95,47 @@ export function createHTMLShell(options: CreateHtmlShellOptions = {}) {
     ${liveReloadScript}
   </body>
 </html>`;
+  return { start, end };
 }
 
-export function renderRSCToString(
-  payload: ClientNavigationPayload,
-  options: Pick<SendRSCOptions, "moduleMap" | "onError"> = {}
-) {
-  const {
-    moduleMap = {},
-    onError = defaultOnError,
-  } = options;
+// Preserve the existing text format for ordinary pages. Flight can contain
+// arbitrary binary rows, for which a UTF-8 round trip would change byte lengths.
+export function encodeInitialFlight(bytes: Buffer) {
+  return isUtf8(bytes) ? bytes.toString("utf8") : "wfz:base64:" + bytes.toString("base64");
+}
 
-  return new Promise<string>((resolve, reject) => {
-    const chunks: Uint8Array[] = [];
-    const writable = new Writable({
+export function renderFlight(
+  payload: ClientNavigationPayload,
+  options: Pick<SendRSCOptions, "moduleMap" | "onError"> & {
+    signal?: AbortSignal;
+    onChunk?: (chunk: Buffer) => void;
+  } = {},
+) {
+  const { moduleMap = {}, onError = defaultOnError, signal, onChunk } = options;
+  return new Promise<Buffer>((resolve, reject) => {
+    signal?.throwIfAborted();
+    const chunks: Buffer[] = [];
+    const output = new Writable({
       write(chunk, _encoding, callback) {
-        const normalized =
-          typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk);
-        chunks.push(normalized);
+        chunks.push(chunk);
+        onChunk?.(chunk);
         callback();
       },
     });
-
-    writable.on("finish", () => {
-      resolve(Buffer.concat(chunks).toString("utf8"));
+    const stream = renderToPipeableStream(payload, moduleMap, {
+      onError: (error: unknown) => { if (!signal?.aborted) onError(error); },
     });
-    writable.on("error", reject);
-
-    const stream = renderToPipeableStream(payload, moduleMap, { onError });
-    stream.pipe(writable);
+    const abort = () => {
+      reject(signal?.reason);
+      stream.abort(signal?.reason);
+      output.destroy();
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    output.on("close", () => signal?.removeEventListener("abort", abort));
+    output.on("error", reject);
+    output.on("finish", () => resolve(Buffer.concat(chunks)));
+    stream.pipe(output);
   });
-}
-
-function createReadableStreamFromString(value: string) {
-  const encoder = new TextEncoder();
-
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(encoder.encode(value));
-      controller.close();
-    },
-  });
-}
-
-async function decodeFlightPayloadFromString(
-  flightData: string,
-  moduleMap: Record<string, unknown> = {}
-) {
-  const clientNode = reactServerDomClientNode as {
-    createFromNodeStream?: (
-      stream: NodeJS.ReadableStream,
-      serverConsumerManifest: {
-        moduleMap: Record<string, unknown>;
-        serverModuleMap: null;
-        moduleLoading: null;
-      },
-      options?: Record<string, unknown>
-    ) => Promise<unknown> | unknown;
-    createFromReadableStream?: (
-      stream: ReadableStream<Uint8Array>,
-      options: {
-        serverConsumerManifest: {
-          moduleMap: Record<string, unknown>;
-          serverModuleMap: null;
-          moduleLoading: null;
-        };
-      }
-    ) => Promise<unknown> | unknown;
-  };
-  const serverConsumerManifest = {
-    moduleMap,
-    serverModuleMap: null,
-    moduleLoading: null,
-  };
-
-  if (typeof clientNode.createFromNodeStream === "function") {
-    return await clientNode.createFromNodeStream(
-      Readable.from([Buffer.from(flightData)]),
-      serverConsumerManifest,
-    );
-  }
-
-  if (typeof clientNode.createFromReadableStream === "function") {
-    return await clientNode.createFromReadableStream(
-      createReadableStreamFromString(flightData),
-      { serverConsumerManifest },
-    );
-  }
-
-  throw new Error(
-    "react-server-dom-webpack/client.node does not provide createFromNodeStream or createFromReadableStream.",
-  );
-}
-
-export async function renderHtmlFromFlightData(
-  flightData: string,
-  options: Pick<SendRSCOptions, "moduleMap">
-) {
-  const appRequire = createRequire(path.join(process.cwd(), "__webframez_react_server__.js"));
-  const target = globalThis as typeof globalThis & {
-    __webpack_chunk_load__?: (id: unknown) => Promise<void>;
-    __webpack_require__?: (id: unknown) => unknown;
-  };
-  target.__webpack_chunk_load__ = () => Promise.resolve();
-  target.__webpack_require__ = (id: unknown) => {
-    if (typeof id !== "string") {
-      return appRequire(id as never);
-    }
-
-    if (id.startsWith("./")) {
-      return appRequire(path.resolve(process.cwd(), id.slice(2)));
-    }
-
-    return appRequire(id);
-  };
-  const reactDomPkg = appRequire.resolve("react-dom/package.json");
-  const { renderToString } = appRequire(path.join(path.dirname(reactDomPkg), "server.node.js")) as {
-    renderToString: (model: unknown) => string;
-  };
-  const payload = await decodeFlightPayloadFromString(flightData, options.moduleMap ?? {});
-
-  const model =
-    payload && typeof payload === "object" && "model" in payload
-      ? payload.model
-      : payload;
-
-  const basename =
-    payload &&
-    typeof payload === "object" &&
-    "head" in payload &&
-    payload.head &&
-    typeof payload.head === "object" &&
-    "basename" in payload.head &&
-    typeof payload.head.basename === "string"
-      ? payload.head.basename
-      : "";
-
-  const basenameTarget = globalThis as { __RSC_BASENAME?: string };
-  const previousBasename = basenameTarget.__RSC_BASENAME;
-  basenameTarget.__RSC_BASENAME = basename;
-  try {
-    return renderToString(model);
-  } finally {
-    basenameTarget.__RSC_BASENAME = previousBasename;
-  }
 }
 
 export function sendRSC(
@@ -254,7 +154,12 @@ export function sendRSC(
   res.setHeader("Content-Type", contentType);
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
 
-  const stream = renderToPipeableStream(model, moduleMap, { onError });
+  const stream = renderToPipeableStream(model, moduleMap, {
+    onError: (error: unknown) => { if (!res.destroyed) onError(error); },
+  });
+  res.once("close", () => {
+    if (!res.writableFinished) stream.abort();
+  });
   stream.pipe(res);
 
   return stream;

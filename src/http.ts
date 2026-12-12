@@ -16,7 +16,9 @@ import {
   gzip,
 } from "node:zlib";
 import { promisify } from "node:util";
-import { createHTMLShell, renderRSCToString, sendRSC } from "./server";
+import { once } from "node:events";
+import { measure } from "./timing";
+import { createHTMLShell, createShellParts, encodeInitialFlight, renderFlight, sendRSC } from "./server";
 import { createFileRouter, parseSearchParams, renderHeadToString } from "./router";
 import type {
   ClientNavigationPayload,
@@ -48,12 +50,18 @@ export interface CreateNodeHandlerRoutingOptions {
 export interface CreateNodeHandlerOptions
   extends CreateNodeHandlerPathsOptions,
     CreateNodeHandlerRoutingOptions {
+  /** Number of lazily started HTML workers per handler, 1 by default. */
+  ssrWorkers?: number;
+  /** Stream Suspense boundaries as they become ready. */
+  streaming?: boolean;
+  onTiming?: import("./types.js").RenderTimingHook;
   onData?: RouteDataHook;
   onError?: RouteErrorHook;
   auth?: string | AuthScope | (() => AuthScope);
 }
 
 type CoreRequestBridge = {
+  auth?: unknown;
   env?: unknown;
   website?: unknown;
   __webframezReactContext?: {
@@ -235,33 +243,23 @@ async function sendTextResponse(
 }
 
 type InitialHtmlFlightPayload = {
-  flightData: string;
-  moduleMap: Record<string, { "*": { id: string | number; chunks?: Array<string | number>; name?: string; async?: boolean } }>;
-};
-
-type InitialHtmlWorkerRequest = {
-  id: number;
-  type: "render-flight";
-  payload: InitialHtmlFlightPayload;
+  version: string;
+  moduleMap: Record<string, unknown>;
+  flightData?: Buffer;
+  signal?: AbortSignal;
+  onChunk?: (chunk: Buffer) => Promise<void>;
 };
 
 type InitialHtmlWorkerResponse =
-  | {
-      id: number;
-      ok: true;
-      html: string;
-    }
-  | {
-      id: number;
-      ok: false;
-      error: string;
-    };
+  | { id: number; chunk: Buffer }
+  | { id: number; ok: true; html: string }
+  | { id: number; ok: false; error: string };
 
 const INITIAL_HTML_WORKER_SCRIPT = `
 const fs = require("node:fs");
 const path = require("node:path");
 const Module = require("node:module");
-const { Readable, Writable } = require("node:stream");
+const { Readable, Writable, PassThrough } = require("node:stream");
 const reactServerDomClientNode = require("react-server-dom-webpack/client.node");
 
 const originalResolveFilename = Module._resolveFilename;
@@ -389,131 +387,88 @@ globalThis.__webpack_require__ = function __webframezNodeRequire(id) {
   return require(id);
 };
 
-function renderHtml(model) {
+const jobs = new Map();
+let manifest;
+const routingContext = globalThis.__WEBFRAMEZ_ROUTING_CONTEXT__ ??=
+  new (require("node:async_hooks").AsyncLocalStorage)();
+
+function renderHtml(model, job) {
   return new Promise((resolve, reject) => {
-    let didError = false;
     const chunks = [];
-    const writable = new Writable({
-      write(chunk, _encoding, callback) {
-        const normalized =
-          typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk);
-        chunks.push(normalized);
-        callback();
+    const output = new Writable({
+      write(chunk, encoding, done) {
+        if (!job.streaming) {
+          chunks.push(chunk);
+          done();
+          return;
+        }
+        // Only one unacknowledged HTML chunk per job, even for slow clients.
+        job.ack = done;
+        process.send({ id: job.id, chunk }, error => {
+          if (error) output.destroy(error);
+        });
       }
     });
-
-    writable.on("finish", () => {
-      if (didError) {
-        reject(new Error("Initial HTML stream finished after a render error."));
-        return;
-      }
-
-      resolve(Buffer.concat(chunks).toString("utf8"));
-    });
-    writable.on("error", reject);
-
-    const stream = reactDomServer.renderToPipeableStream(model, {
-      onAllReady() {
-        stream.pipe(writable);
-      },
-      onError(error) {
-        didError = true;
-        reject(error);
-      }
+    job.output = output;
+    output.on("finish", () => resolve(job.streaming ? "" : Buffer.concat(chunks).toString("utf8")));
+    output.on("error", reject);
+    const pipe = () => job.stream.pipe(output);
+    job.stream = reactDomServer.renderToPipeableStream(model, {
+      onShellReady: job.streaming ? pipe : undefined,
+      onAllReady: job.streaming ? undefined : pipe,
+      onShellError: reject,
+      onError: reject
     });
   });
 }
 
-function createReadableStreamFromString(value) {
-  const encoder = new TextEncoder();
-
-  return new ReadableStream({
-    start(controller) {
-      controller.enqueue(encoder.encode(value));
-      controller.close();
-    }
-  });
+async function render(job, moduleMap) {
+  const consumer = { moduleMap, serverModuleMap: null, moduleLoading: null };
+  const payload = typeof reactServerDomClientNode.createFromNodeStream === "function"
+    ? await reactServerDomClientNode.createFromNodeStream(job.input, consumer)
+    : await reactServerDomClientNode.createFromReadableStream(Readable.toWeb(job.input), { serverConsumerManifest: consumer });
+  if (!jobs.has(job.id)) return;
+  const model = payload && typeof payload === "object" && "model" in payload ? payload.model : payload;
+  const basename = typeof payload?.head?.basename === "string" ? payload.head.basename : "";
+  // The client reserves slot 1 for the loader. Match that shape for useId.
+  return routingContext.run(basename, () => renderHtml(React.createElement(React.Fragment, null, null, model), job));
 }
 
-async function decodeFlightPayloadFromString(flightData, moduleMap) {
-  const serverConsumerManifest = {
-    moduleMap: moduleMap || {},
-    serverModuleMap: null,
-    moduleLoading: null
-  };
-
-  if (typeof reactServerDomClientNode.createFromNodeStream === "function") {
-    return await reactServerDomClientNode.createFromNodeStream(
-      Readable.from([Buffer.from(flightData)]),
-      serverConsumerManifest
-    );
+function finish(job, reply) {
+  if (!jobs.delete(job.id)) return;
+  if (!reply?.ok) {
+    job.input.destroy();
+    job.stream?.abort();
+    job.output?.destroy();
+    job.ack?.();
   }
-
-  if (typeof reactServerDomClientNode.createFromReadableStream === "function") {
-    return await reactServerDomClientNode.createFromReadableStream(
-      createReadableStreamFromString(flightData),
-      { serverConsumerManifest }
-    );
-  }
-
-  throw new Error(
-    "react-server-dom-webpack/client.node does not provide createFromNodeStream or createFromReadableStream."
-  );
+  if (reply && process.connected) process.send({ id: job.id, ...reply });
 }
 
-async function renderHtmlFromFlightData(flightData, moduleMap) {
-  const payload = await decodeFlightPayloadFromString(flightData, moduleMap);
-
-  const model =
-    payload && typeof payload === "object" && "model" in payload
-      ? payload.model
-      : payload;
-
-  const basename =
-    payload &&
-    typeof payload === "object" &&
-    payload.head &&
-    typeof payload.head.basename === "string"
-      ? payload.head.basename
-      : "";
-
-  const routingContext = globalThis.__WEBFRAMEZ_ROUTING_CONTEXT__ ??=
-    new (require("node:async_hooks").AsyncLocalStorage)();
-  return routingContext.run(basename, async () => {
-    const previousBasename = globalThis.__RSC_BASENAME;
-    globalThis.__RSC_BASENAME = basename;
-    try {
-      // Match the client fragment: the loader occupies slot 1 even before mounting.
-      // Keeping the model in slot 2 preserves React useId across SSR and hydration.
-      return await renderHtml(React.createElement(React.Fragment, null, null, model));
-    } finally {
-      globalThis.__RSC_BASENAME = previousBasename;
+process.on("message", message => {
+  const { id, type } = message;
+  if (type !== "render-flight") {
+    const job = jobs.get(id);
+    if (!job) return;
+    if (type === "cancel") finish(job);
+    if (type === "flight-chunk") job.input.write(message.chunk);
+    if (type === "flight-end") job.input.end();
+    if (type === "ack") {
+      const ack = job.ack;
+      job.ack = undefined;
+      ack?.();
     }
-  });
-}
-
-process.on("message", async (message) => {
-  if (!message || message.type !== "render-flight") {
     return;
   }
 
-  try {
-    const html = await renderHtmlFromFlightData(
-      message.payload.flightData || "",
-      message.payload.moduleMap || {},
-    );
-
-    if (typeof process.send === "function") {
-      process.send({ id: message.id, ok: true, html });
-    }
-  } catch (error) {
-    const formatted = error && (error.stack || String(error))
-      ? (error.stack || String(error))
-      : "Unknown SSR worker error";
-    if (typeof process.send === "function") {
-      process.send({ id: message.id, ok: false, error: formatted });
-    }
-  }
+  const { moduleMap, flightData } = message.payload;
+  if (moduleMap) manifest = moduleMap;
+  const job = { id, streaming: flightData === undefined, input: flightData === undefined ? new PassThrough() : Readable.from([flightData]) };
+  jobs.set(id, job);
+  render(job, manifest).then(
+    html => finish(job, { ok: true, html }),
+    error => finish(job, { ok: false, error: error?.stack || String(error) }),
+  );
 });
 `;
 
@@ -598,6 +553,7 @@ async function createRouteRequestContext(
   originalPathname: string,
   authResolver?: CreateNodeHandlerOptions["auth"],
   response?: ServerResponse,
+  signal?: AbortSignal,
 ): Promise<RouteRequestContext> {
   const context: RouteRequestContext = {
     host: getRequestHost(req),
@@ -616,7 +572,22 @@ async function createRouteRequestContext(
     const { Response } = await import("@webtypen/webframez-core");
     await auth.resolve(request, response ? new Response().setServerResponse(response) : undefined);
   }
+  signal?.throwIfAborted();
+  const values = new Map<string, Promise<unknown>>();
+  function memo<T>(key: string, load: () => T | Promise<T>): Promise<T> {
+    signal?.throwIfAborted();
+    if (typeof request?.memo === "function") return request.memo(key, load);
+    if (!values.has(key)) {
+      const result = Promise.resolve().then(load);
+      values.set(key, result);
+      result.catch(() => values.delete(key));
+    }
+    return values.get(key) as Promise<T>;
+  }
+
   Object.defineProperties(context, {
+    signal: { value: signal, enumerable: false },
+    memo: { value: memo, enumerable: false },
     req: { value: request, enumerable: false },
     auth: { get: () => request?.auth ?? null, enumerable: false },
   });
@@ -630,7 +601,7 @@ async function wrapAuthModel(model: React.ReactNode, context: RouteContext, auth
   const snapshot = auth!.snapshot(context.request.auth);
   const session = snapshot?.session;
   const boundary = session ? JSON.stringify([session.issuer, session.subject, session.environment, session.scope]) : "anonymous";
-  return React.createElement(AuthProvider, { key: boundary, auth: snapshot }, model);
+  return React.createElement(AuthProvider, { key: boundary, auth: snapshot, children: model });
 }
 
 function stripBasePath(pathname: string, basePath: string) {
@@ -698,148 +669,184 @@ function joinRuntimeAssetPath(basePath: string, pathname: string) {
 }
 
 function sanitizeInitialHtmlWorkerNodeOptions(rawNodeOptions?: string) {
-  if (!rawNodeOptions || rawNodeOptions.trim() === "") {
-    return "";
+  // The HTML renderer needs regular React. Keep unrelated options, including quoted paths, intact.
+  const tokens = rawNodeOptions?.match(/(?:[^\s"]|"(?:\\.|[^"\\])*")+/g) ?? [];
+  const kept: string[] = [];
+
+  for (let index = 0; index < tokens.length; index += 1) {
+    const option = /^(--conditions|-C|--require|-r)(?:=(.*))?$/.exec(tokens[index].replaceAll('"', ""));
+    if (option) {
+      const [, flag, inlineValue] = option;
+      const value = inlineValue ?? tokens[index + 1]?.replaceAll('"', "");
+      const serverOnly = flag === "--conditions" || flag === "-C"
+        ? value === "react-server"
+        : /(?:^|[\\/])webframez-react[\\/]register(?:\.cjs)?$/.test(value ?? "");
+
+      if (serverOnly) {
+        if (inlineValue === undefined) index += 1;
+        continue;
+      }
+    }
+
+    kept.push(tokens[index]);
   }
 
-  return rawNodeOptions
-    .replace(/(^|\s)--conditions\s+react-server(?=\s|$)/g, " ")
-    .replace(/(^|\s)-r\s+(\S*webframez-react\/register)(?=\s|$)/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  return kept.join(" ");
 }
 
-function createInitialHtmlWorker(_pagesDir: string) {
-  let child: ChildProcess | null = null;
-  let nextRequestId = 1;
-  let stderrBuffer = "";
-  const pending = new Map<
-    number,
-    {
-      resolve: (html: string) => void;
-      reject: (error: Error) => void;
-      timeout: NodeJS.Timeout;
+function createInitialHtmlWorker(version: string) {
+  const child = spawn(process.execPath, ["-e", INITIAL_HTML_WORKER_SCRIPT], {
+    cwd: process.cwd(),
+    env: { ...process.env, NODE_OPTIONS: sanitizeInitialHtmlWorkerNodeOptions(process.env.NODE_OPTIONS) },
+    stdio: ["ignore", "ignore", "pipe", "ipc"],
+    serialization: "advanced",
+  });
+  let nextId = 0;
+  let draining = false;
+  let closed = false;
+  let stderr = "";
+  const pending = new Map<number, {
+    finish: (error?: Error, html?: string) => void;
+    write?: (chunk: Buffer) => Promise<void>;
+  }>();
+
+  function close(error: Error) {
+    if (closed) return;
+    closed = true;
+    for (const job of pending.values()) job.finish(error);
+    if (!child.killed && child.exitCode === null) child.kill();
+  }
+
+  function send(message: object) {
+    if (closed) return;
+    try {
+      child.send(message, error => {
+        if (error) close(new WorkerDisconnected(error.message));
+      });
+    } catch (error) {
+      close(new WorkerDisconnected(String(error)));
     }
-  >();
+  }
 
-  const rejectPending = (error: Error) => {
-    for (const entry of pending.values()) {
-      clearTimeout(entry.timeout);
-      entry.reject(error);
+  child.stderr?.on("data", chunk => { stderr = (stderr + chunk.toString("utf8")).slice(-8192); });
+  child.on("error", error => close(new WorkerDisconnected(error.message)));
+  child.on("exit", (code, signal) => close(new WorkerDisconnected("HTML worker exited (" + (signal ?? code) + ") " + stderr)));
+  child.on("disconnect", () => close(new WorkerDisconnected("HTML worker disconnected")));
+  child.on("message", (message: InitialHtmlWorkerResponse) => {
+    const job = pending.get(message.id);
+    if (!job) return;
+    if ("chunk" in message) {
+      job.write!(message.chunk).then(() => {
+        if (pending.has(message.id)) send({ id: message.id, type: "ack" });
+      }, error => job.finish(error));
+    } else if (message.ok) {
+      job.finish(undefined, message.html);
+    } else {
+      job.finish(new Error(message.error));
     }
-    pending.clear();
-  };
+  });
 
-  const stopWorker = () => {
-    if (!child) {
-      return;
-    }
+  function render(payload: InitialHtmlFlightPayload, produce?: FlightProducer) {
+    const id = ++nextId;
+    const { signal, onChunk, flightData } = payload;
+    const cancel = () => pending.get(id)?.finish(signal?.reason ?? new Error("Render cancelled"));
+    const result = new Promise<string>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        pending.get(id)?.finish(new Error("Initial HTML worker timed out"));
+        // Retire a possibly stuck worker without rejecting unrelated requests.
+        retire();
+      }, 10_000);
 
-    child.removeAllListeners();
-    if (!child.killed) {
-      child.kill();
-    }
-    child = null;
-  };
-
-  const startWorker = () => {
-    if (child && child.connected && !child.killed) {
-      return child;
-    }
-
-    stderrBuffer = "";
-    child = spawn(process.execPath, ["-e", INITIAL_HTML_WORKER_SCRIPT], {
-      cwd: process.cwd(),
-      env: {
-        ...process.env,
-        NODE_OPTIONS: sanitizeInitialHtmlWorkerNodeOptions(process.env.NODE_OPTIONS),
-      },
-      stdio: ["ignore", "ignore", "pipe", "ipc"],
-    });
-
-    child.on("message", (message: InitialHtmlWorkerResponse) => {
-      if (!message || typeof message.id !== "number") {
-        return;
+      function finish(error?: Error, html?: string) {
+        if (!pending.delete(id)) return;
+        clearTimeout(timeout);
+        signal?.removeEventListener("abort", cancel);
+        if (error) {
+          send({ type: "cancel", id });
+          reject(error);
+        } else {
+          resolve(html ?? "");
+        }
+        if (draining && !pending.size) close(new Error("HTML worker retired"));
       }
 
-      const entry = pending.get(message.id);
-      if (!entry) {
-        return;
-      }
-
-      pending.delete(message.id);
-      clearTimeout(entry.timeout);
-
-      if (message.ok) {
-        entry.resolve(message.html);
-        return;
-      }
-
-      entry.reject(new Error(message.error));
+      pending.set(id, { finish, write: onChunk });
+      signal?.addEventListener("abort", cancel, { once: true });
+      // IPC preserves message order. The first request initializes this generation.
+      send({ id, type: "render-flight", payload: { flightData, moduleMap: id === 1 ? payload.moduleMap : undefined } });
     });
+    if (!produce) return result;
+    const input = produce(chunk => {
+      if (pending.has(id)) send({ type: "flight-chunk", id, chunk });
+    }).then(() => {
+      if (pending.has(id)) send({ type: "flight-end", id });
+    }, error => pending.get(id)?.finish(error));
+    return Promise.all([result, input]).then(([html]) => html);
+  }
 
-    child.stderr?.on("data", (chunk) => {
-      stderrBuffer = `${stderrBuffer}${chunk.toString("utf8")}`.slice(-8_192);
-    });
-
-    child.on("exit", (code, signal) => {
-      const suffix = stderrBuffer.trim() !== ""
-        ? `\n${stderrBuffer.trim()}`
-        : "";
-      rejectPending(
-        new Error(
-          `[webframez-react] Initial HTML worker exited (${signal ?? code ?? "unknown"})${suffix}`,
-        ),
-      );
-      child = null;
-    });
-
-    child.on("error", (error) => {
-      rejectPending(error instanceof Error ? error : new Error(String(error)));
-      child = null;
-    });
-
-    return child;
-  };
+  function retire() {
+    draining = true;
+    if (!pending.size) close(new Error("HTML worker retired"));
+  }
 
   return {
-    renderFromFlightData(payload: InitialHtmlFlightPayload) {
-      const activeChild = startWorker();
-      const requestId = nextRequestId++;
+    version,
+    render,
+    retire,
+    close,
+    get available() { return !closed && !draining; },
+    get active() { return pending.size; },
+  };
+}
 
-      return new Promise<string>((resolve, reject) => {
-        const timeout = setTimeout(() => {
-          rejectPending(new Error("[webframez-react] Initial HTML worker timed out"));
-          stopWorker();
-        }, 10_000);
+type FlightProducer = (send: (chunk: Buffer) => void) => Promise<void>;
 
-        pending.set(requestId, { resolve, reject, timeout });
+class WorkerDisconnected extends Error {}
 
-        const request: InitialHtmlWorkerRequest = {
-          id: requestId,
-          type: "render-flight",
-          payload,
-        };
+function createHtmlPool(size = 1) {
+  if (!Number.isInteger(size) || size < 1 || size > 32) {
+    throw new RangeError("ssrWorkers must be an integer from 1 to 32");
+  }
 
-        activeChild.send(request, (error) => {
-          if (!error) {
-            return;
-          }
+  const workers = new Set<ReturnType<typeof createInitialHtmlWorker>>();
+  let disposed = false;
 
-          const entry = pending.get(requestId);
-          if (!entry) {
-            return;
-          }
+  function acquire(version: string) {
+    if (disposed) throw new Error("HTML renderer disposed");
+    let best: ReturnType<typeof createInitialHtmlWorker> | undefined;
+    let count = 0;
+    for (const worker of workers) {
+      if (!worker.available || worker.version !== version) {
+        worker.retire();
+        if (!worker.active) workers.delete(worker);
+        continue;
+      }
+      count++;
+      if (!best || worker.active < best.active) best = worker;
+    }
 
-          pending.delete(requestId);
-          clearTimeout(entry.timeout);
-          entry.reject(error instanceof Error ? error : new Error(String(error)));
-        });
-      });
+    if (best && (!best.active || count >= size)) return best;
+    const next = createInitialHtmlWorker(version);
+    workers.add(next);
+    return next;
+  }
+
+  return {
+    async renderFromFlightData(payload: InitialHtmlFlightPayload, produce?: FlightProducer) {
+      payload.signal?.throwIfAborted();
+      try {
+        return await acquire(payload.version).render(payload, produce);
+      } catch (error) {
+        // Only a lost process may be retried. Never replay a partial stream.
+        if (produce || !(error instanceof WorkerDisconnected)) throw error;
+        payload.signal?.throwIfAborted();
+        return acquire(payload.version).render(payload);
+      }
     },
     dispose() {
-      rejectPending(new Error("[webframez-react] Initial HTML worker disposed"));
-      stopWorker();
+      disposed = true;
+      for (const worker of workers) worker.close(new Error("Initial HTML worker disposed"));
+      workers.clear();
     },
   };
 }
@@ -1137,7 +1144,7 @@ function createManifestLoader(options: {
 
   return () => {
     const stat = fs.statSync(options.manifestPath);
-    const cacheKey = `${Math.floor(stat.mtimeMs)}-${stat.size}`;
+    const cacheKey = `${stat.mtimeMs}-${stat.size}-${stat.ino}`;
     if (cache && cache.cacheKey === cacheKey) {
       return cache;
     }
@@ -1162,6 +1169,30 @@ function createManifestLoader(options: {
   };
 }
 
+// A server can mount many independent renderers. Install one shutdown listener
+// per signal and detach it after the last handler has been disposed.
+const disposers = new Set<() => void>();
+
+function disposeHandlers() {
+  for (const dispose of disposers) dispose();
+}
+
+function trackHandler(dispose: () => void) {
+  if (disposers.size === 0) {
+    process.once("exit", disposeHandlers);
+    process.on("SIGINT", disposeHandlers);
+    process.on("SIGTERM", disposeHandlers);
+  }
+  disposers.add(dispose);
+}
+
+function untrackHandler(dispose: () => void) {
+  if (!disposers.delete(dispose) || disposers.size) return;
+  process.removeListener("exit", disposeHandlers);
+  process.removeListener("SIGINT", disposeHandlers);
+  process.removeListener("SIGTERM", disposeHandlers);
+}
+
 export function createNodeRequestHandler(options: CreateNodeHandlerOptions) {
   const devServerId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const distRootDir = path.resolve(options.distRootDir);
@@ -1175,6 +1206,7 @@ export function createNodeRequestHandler(options: CreateNodeHandlerOptions) {
   const clientScriptUrl = options.clientScriptUrl ?? `${basePath}/assets/client.js`;
   const nodeEnv = process.env.NODE_ENV || "";
   const runningInWatchMode = Array.isArray(process.execArgv) && process.execArgv.includes("--watch");
+  const cacheRouteIndex = nodeEnv === "production" && !runningInWatchMode;
   const liveReloadEnabled =
     options.liveReloadPath !== false && (nodeEnv === "development" || runningInWatchMode);
   const liveReloadPath =
@@ -1183,26 +1215,25 @@ export function createNodeRequestHandler(options: CreateNodeHandlerOptions) {
       : options.liveReloadPath ?? `${basePath || ""}/__webframez_live_reload`;
   const liveReloadClients = new Set<ServerResponse>();
 
-  const router = createFileRouter({ pagesDir, onData: options.onData, onError: options.onError });
+  const router = createFileRouter({ pagesDir, onData: options.onData, onError: options.onError, onTiming: options.onTiming });
   const getManifestState = createManifestLoader({
     distRootDir,
     pagesDir,
     manifestPath,
     cwd: process.cwd(),
   });
-  const initialHtmlWorker = createInitialHtmlWorker(pagesDir);
+  const initialHtmlWorker = createHtmlPool(options.ssrWorkers);
   const disposeRequestResources = () => {
     // End development streams so the host's server.close() can finish.
     for (const response of liveReloadClients) response.end();
     liveReloadClients.clear();
+    untrackHandler(disposeRequestResources);
     initialHtmlWorker.dispose();
   };
 
-  process.once("exit", disposeRequestResources);
-  process.on("SIGINT", disposeRequestResources);
-  process.on("SIGTERM", disposeRequestResources);
+  trackHandler(disposeRequestResources);
 
-  const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
+  const handleRequest = async (req: IncomingMessage, res: ServerResponse, signal: AbortSignal) => {
     if (!req.url) {
       res.statusCode = 400;
       res.end("Bad request");
@@ -1253,22 +1284,39 @@ export function createNodeRequestHandler(options: CreateNodeHandlerOptions) {
     if (url.pathname === rscPath) {
       const manifestState = getManifestState();
       const pathname = stripBasePath(url.searchParams.get("path") || "/", basePath);
+      const prefetch = req.headers["x-webframez-prefetch"] === "intent";
+      if (prefetch && (req.method !== "GET" || options.auth || req.headers.cookie || req.headers.authorization ||
+          res.hasHeader("Set-Cookie") || (req as IncomingMessageWithCoreBridge).__webframezCoreRequest?.auth)) {
+        res.statusCode = 204;
+        res.setHeader("Cache-Control", "no-store");
+        res.end();
+        return;
+      }
       const requestContext = await createRouteRequestContext(
         req,
         pathname,
         url.searchParams.get("path") || "/",
         options.auth,
         res,
+        signal,
       );
       const search = new URLSearchParams(url.searchParams.get("search") || "");
-      let resolved = await withRequestBasename(basePath, () =>
+      const resolved = await measure(options.onTiming, "route", () =>
         router.resolve({
           pathname,
+          prefetch,
+          routeVersion: cacheRouteIndex ? manifestState.cacheKey : undefined,
           searchParams: parseSearchParams(search),
           cookies: requestCookies,
           request: requestContext,
         })
       );
+      if (prefetch && (resolved.statusCode !== 200 || res.hasHeader("Set-Cookie") || requestContext.auth)) {
+        res.statusCode = 204;
+        res.setHeader("Cache-Control", "no-store");
+        res.end();
+        return;
+      }
       resolved.head = { ...resolved.head, basename: resolved.head.basename ?? basePath };
       const authClient = (requestContext as RouteRequestContext & { authClient?: object }).authClient;
       if (authClient) resolved.head.meta = [...(resolved.head.meta || []), { name: "webframez-auth", content: JSON.stringify(authClient) }];
@@ -1283,7 +1331,11 @@ export function createNodeRequestHandler(options: CreateNodeHandlerOptions) {
           pageModel: resolved.pageModel,
         }),
       };
-      res.setHeader("Vary", "X-Webframez-RSC-Version");
+      signal.throwIfAborted();
+      if (prefetch) {
+        res.setHeader("X-Webframez-Prefetch", "public");
+      }
+      res.setHeader("Vary", "X-Webframez-RSC-Version, X-Webframez-Prefetch");
       res.setHeader("X-Webframez-React-Build", manifestState.buildId);
       sendRSC(res, payload, {
         moduleMap: manifestState.moduleMap,
@@ -1344,8 +1396,9 @@ export function createNodeRequestHandler(options: CreateNodeHandlerOptions) {
         }
       }
 
-      const stream = fs.createReadStream(sourcePath);
+      const stream = fs.createReadStream(sourcePath, { signal });
       stream.on("error", () => {
+        if (signal.aborted) return;
         if (!res.headersSent) {
           res.statusCode = 404;
         }
@@ -1366,10 +1419,12 @@ export function createNodeRequestHandler(options: CreateNodeHandlerOptions) {
       return;
     }
 
-    const routeRequest = await createRouteRequestContext(req, stripBasePath(url.pathname, basePath), url.pathname, options.auth, res);
-    let resolved = await withRequestBasename(basePath, () =>
+    const routeRequest = await createRouteRequestContext(req, stripBasePath(url.pathname, basePath), url.pathname, options.auth, res, signal);
+    const manifestState = getManifestState();
+    let resolved = await measure(options.onTiming, "route", () =>
       router.resolve({
         pathname: stripBasePath(url.pathname, basePath),
+        routeVersion: cacheRouteIndex ? manifestState.cacheKey : undefined,
         searchParams: parseSearchParams(url.searchParams),
         cookies: requestCookies,
         request: routeRequest,
@@ -1385,120 +1440,152 @@ export function createNodeRequestHandler(options: CreateNodeHandlerOptions) {
       model: await wrapAuthModel(resolved.model, resolved.context, options.auth),
       head: resolved.head,
     };
-    const manifestState = getManifestState();
     const renderErrors: Promise<void>[] = [];
-    let initialFlightData = await renderRSCToString(initialPayload, {
-      moduleMap: manifestState.moduleMap,
-      onError: error => { renderErrors.push(reportRouteError(error, resolved.context, options.onError)); },
-    });
-    await Promise.all(renderErrors);
-    if (renderErrors.length) {
-      resolved = await router.resolveError(resolved.context, 500, "Internal server error");
-      initialFlightData = await renderRSCToString({ version: 2, format: "model", model: resolved.model, head: resolved.head }, {
-        moduleMap: manifestState.moduleMap,
-        onError: error => { void reportRouteError(error, resolved.context, options.onError); },
-      });
-    }
-    const transportBasePath =
-      normalizeRuntimeBasePath(resolved.head.transportBasePath) ??
-      normalizeRuntimeBasePath(basePath) ??
-      "";
-    const shellClientScriptUrl = appendAssetVersion(
-      joinRuntimeAssetPath(
-        transportBasePath,
-        clientScriptUrl,
-      ),
-      manifestState.buildId,
-    );
-    const shellRscEndpoint = joinRuntimeBasePath(transportBasePath, "/rsc");
-    const shellBasename =
-      normalizeRuntimeBasePath(resolved.head.basename) ??
-      normalizeRuntimeBasePath(basePath) ??
-      "";
-    const shellRouteBasePath =
-      normalizeRuntimeBasePath(resolved.head.routeBasePath) ?? "";
-    let rootHtml: string;
-    try {
-      rootHtml = await initialHtmlWorker.renderFromFlightData({
-        flightData: initialFlightData,
-        moduleMap: manifestState.serverConsumerModuleMap,
-      });
-    } catch (error) {
-      if (!renderErrors.length) await reportRouteError(error, resolved.context, options.onError);
-      try {
-        initialHtmlWorker.dispose();
-        rootHtml = await initialHtmlWorker.renderFromFlightData({
-          flightData: initialFlightData,
-          moduleMap: manifestState.serverConsumerModuleMap,
-        });
-      } catch (retryError) {
-        console.error("[webframez-react] Retry for initial HTML failed", retryError);
-        try {
-          initialHtmlWorker.dispose();
-          rootHtml = await initialHtmlWorker.renderFromFlightData({
-            flightData: initialFlightData,
-            moduleMap: manifestState.serverConsumerModuleMap,
-          });
-        } catch (flightRenderError) {
-          console.error("[webframez-react] Flight-to-HTML render failed", flightRenderError);
-          await sendTextResponse(
-            req,
-            res,
-            createInitialHtmlErrorMarkup("Failed to render initial React HTML."),
-            {
-              statusCode: 500,
-              contentType: "text/html; charset=utf-8",
-              compress: nodeEnv === "production",
-            },
-          );
-          return;
-        }
-      }
-    }
-
-    await sendTextResponse(
-      req,
-      res,
-      createHTMLShell({
+    const report = (error: unknown) => {
+      if (!signal.aborted) renderErrors.push(reportRouteError(error, resolved.context, options.onError));
+    };
+    const responseOptions = {
+      statusCode: resolved.statusCode,
+      contentType: "text/html; charset=utf-8",
+      cacheControl: "no-store, no-cache, must-revalidate, proxy-revalidate",
+      compress: nodeEnv === "production",
+    };
+    const shell = () => {
+      const transport = normalizeRuntimeBasePath(resolved.head.transportBasePath) ?? normalizeRuntimeBasePath(basePath) ?? "";
+      return {
         title: resolved.head.title || "Webframez React",
         headTags: renderHeadToString(resolved.head),
         bodyClassName: resolved.head.bodyClassName || "",
-        clientScriptUrl: shellClientScriptUrl,
+        clientScriptUrl: appendAssetVersion(joinRuntimeAssetPath(transport, clientScriptUrl), manifestState.buildId),
         buildId: manifestState.buildId,
-        rscEndpoint: shellRscEndpoint,
-        rootHtml,
-        initialFlightData,
-        basename: shellBasename,
-        routeBasePath: shellRouteBasePath,
+        rscEndpoint: joinRuntimeBasePath(transport, "/rsc"),
+        basename: normalizeRuntimeBasePath(resolved.head.basename) ?? normalizeRuntimeBasePath(basePath) ?? "",
+        routeBasePath: normalizeRuntimeBasePath(resolved.head.routeBasePath) ?? "",
         bodyStartHtml: resolved.head.bodyStartHtml || "",
         bodyEndHtml: resolved.head.bodyEndHtml || "",
         liveReloadPath: liveReloadPath || undefined,
         liveReloadServerId: liveReloadPath ? devServerId : undefined,
-      }),
-      {
-        statusCode: resolved.statusCode,
-        contentType: "text/html; charset=utf-8",
-        cacheControl: "no-store, no-cache, must-revalidate, proxy-revalidate",
-        compress: nodeEnv === "production",
-      },
-    );
+      };
+    };
+    const workerOptions = {
+      moduleMap: manifestState.serverConsumerModuleMap,
+      version: manifestState.cacheKey,
+      signal,
+    };
+    const flightOptions = {
+      moduleMap: manifestState.moduleMap,
+      signal,
+      onError: report,
+    };
+
+    try {
+      if (options.streaming && req.method === "GET" && resolved.statusCode === 200) {
+        const { start } = createShellParts(shell());
+        const rendering = new AbortController();
+        const abort = () => rendering.abort();
+        signal.addEventListener("abort", abort, { once: true });
+        let flightData: Buffer | undefined;
+        try {
+          await measure(options.onTiming, "html", () => initialHtmlWorker.renderFromFlightData({
+            ...workerOptions,
+            onChunk: async chunk => {
+              signal.throwIfAborted();
+              if (!res.headersSent) {
+                res.statusCode = resolved.statusCode;
+                res.setHeader("Content-Type", responseOptions.contentType);
+                res.setHeader("Cache-Control", responseOptions.cacheControl);
+                res.write(start);
+              }
+              if (!res.write(chunk)) await once(res, "drain", { signal });
+            },
+          }, async onChunk => {
+            flightData = await measure(options.onTiming, "flight", () => renderFlight(initialPayload, {
+              ...flightOptions, signal: rendering.signal, onChunk,
+            }));
+          }));
+          signal.throwIfAborted();
+          const parts = createShellParts({ ...shell(), initialFlightData: encodeInitialFlight(flightData!) });
+          if (!res.headersSent) {
+            await sendTextResponse(req, res, parts.start + parts.end, responseOptions);
+          } else {
+            res.end(parts.end);
+          }
+        } finally {
+          signal.removeEventListener("abort", abort);
+          rendering.abort();
+        }
+        return;
+      }
+
+      let flightData = await measure(options.onTiming, "flight", () => renderFlight(initialPayload, flightOptions));
+      if (renderErrors.length) {
+        await Promise.all(renderErrors);
+        resolved = await router.resolveError(resolved.context, 500, "Internal server error");
+        responseOptions.statusCode = resolved.statusCode;
+        flightData = await renderFlight({ version: 2, format: "model", model: resolved.model, head: resolved.head }, flightOptions);
+      }
+      const rootHtml = await measure(options.onTiming, "html", () => initialHtmlWorker.renderFromFlightData({
+        ...workerOptions,
+        flightData,
+      }));
+      signal.throwIfAborted();
+      await sendTextResponse(req, res, createHTMLShell({
+        ...shell(), rootHtml, initialFlightData: encodeInitialFlight(flightData),
+      }), responseOptions);
+    } catch (error) {
+      if (signal.aborted) return;
+      if (!renderErrors.length) report(error);
+      await Promise.all(renderErrors);
+      if (res.headersSent) {
+        // A partial stream cannot be replaced with a different document or status.
+        res.destroy();
+        return;
+      }
+      await sendTextResponse(req, res, createInitialHtmlErrorMarkup("Failed to render initial React HTML."), {
+        ...responseOptions, statusCode: 500,
+      });
+    }
   };
-  return (req: IncomingMessage, res: ServerResponse) => withRequestBasename(basePath, () => handleRequest(req, res));
+
+  async function handler(req: IncomingMessage, res: ServerResponse) {
+    const controller = new AbortController();
+    const abort = () => { if (!res.writableFinished) controller.abort(); };
+    req.once("aborted", abort);
+    res.once("close", abort);
+    const cleanup = () => {
+      req.off("aborted", abort);
+      res.off("close", abort);
+      res.off("finish", cleanup);
+      res.off("close", cleanup);
+    };
+    res.once("finish", cleanup);
+    res.once("close", cleanup);
+    if (req.aborted || res.destroyed) abort();
+    try {
+      if (!controller.signal.aborted) {
+        await withRequestBasename(basePath, () => handleRequest(req, res, controller.signal));
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    }
+  }
+
+  return Object.assign(handler, { dispose: disposeRequestResources });
 }
 
+let standaloneHtmlWorker: ReturnType<typeof createHtmlPool> | undefined;
 
-let standaloneHtmlWorker: ReturnType<typeof createInitialHtmlWorker> | undefined;
 /** Render server React elements (including async components) without hydration. */
 export async function renderReactToHtml(element: unknown): Promise<string> {
   if (!standaloneHtmlWorker) {
-    standaloneHtmlWorker = createInitialHtmlWorker(process.cwd());
+    standaloneHtmlWorker = createHtmlPool();
     process.once("exit", disposeReactHtmlRenderer);
   }
-  const flightData = await renderRSCToString({model: element} as ClientNavigationPayload, {
+  const flightData = await renderFlight({model: element} as ClientNavigationPayload, {
     moduleMap: {},
     onError: (error: unknown) => { console.error("[webframez-react] HTML render failed", error); },
   });
-  return standaloneHtmlWorker.renderFromFlightData({flightData, moduleMap: {}});
+  return standaloneHtmlWorker.renderFromFlightData({ flightData, moduleMap: {}, version: "standalone" });
 }
 
 /** Release the lazily created HTML worker during server shutdown. */

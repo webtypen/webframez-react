@@ -13,17 +13,19 @@ React Server Components (RSC) extension for `@webtypen/webframez-core`.
 ## Requirements
 
 - Node.js `>= 20`
-- `@webtypen/webframez-core` `>=0.3.69` (optional peer; required for Core integration)
-- React 19.x with matching `react-dom` and `react-server-dom-webpack`
+- `@webtypen/webframez-core` `>=0.3.76` (optional peer for Core integration)
+- React 19.x with identical versions of `react`, `react-dom` and `react-server-dom-webpack`
 
-The Core peer has no upper version bound, so newer releases do not require a
-metadata update here. Development and tests use Core `0.3.69`; future Core API
-changes still need compatibility testing.
+The framework and example use React `19.3.1`. Applications provide all three React
+packages as peers. Pin them together and rebuild the client and server when
+upgrading. React's [RSC bundler APIs](https://react.dev/reference/rsc/server-components)
+can change between minor versions.
 
 ## Installation
 
 ```bash
-npm i @webtypen/webframez-react @webtypen/webframez-core react react-dom react-server-dom-webpack
+npm i @webtypen/webframez-react @webtypen/webframez-core
+npm i --save-exact react@19.3.1 react-dom@19.3.1 react-server-dom-webpack@19.3.1
 npm i -D typescript webpack webpack-cli ts-loader
 ```
 
@@ -557,6 +559,16 @@ implicitly. Server requests use an async-local context, and HTML rendering and
 client navigation receive the same basename through the Flight head and HTML
 shell. External URLs and already-prefixed URLs are preserved.
 
+## File route discovery
+
+The production HTTP handler indexes page paths and their matching order once per
+client manifest. When adding, removing or moving a page, rebuild the manifest or
+restart the server. Middleware, data loading and rendering run on every request.
+Development and watch mode scan the page directory on each request.
+
+Standalone `createFileRouter` callers can pass `routeVersion` to `resolve` to reuse
+the index until the version changes. Omit it for live file discovery.
+
 ## Response compression
 
 Production HTML responses use asynchronous Brotli/Gzip compression. HTML, status,
@@ -570,9 +582,71 @@ fall back to streaming compression; no configuration change is required. Asset
 metadata reads are asynchronous. Existing immutable caching for versioned assets
 and `Vary: Accept-Encoding` remain in place.
 
-These changes do not cache authenticated HTML or RSC responses. Worker count,
-initial rendering and application caching retain their existing behavior.
+### Rendering, caching and cancellation
 
+Production reuses the compiled page, layout, error and middleware modules for the
+lifetime of a build. Keep user data in the request context. Module-level variables
+are shared, just like other Node modules. The file router invalidates its module
+graph and file index together on a version change. Rebuild the manifest or restart
+the process when changing pages. Watch mode reloads code on every request.
+
+```ts
+const handler = createNodeRequestHandler({
+  distRootDir: "./dist",
+  ssrWorkers: 2,
+  streaming: true,
+  onTiming({ phase, durationMs }) {
+    metrics.record(phase, durationMs);
+  },
+});
+server.once("close", handler.dispose);
+```
+
+These options also work with `Route.renderReact`. The default is one lazy HTML
+worker and a buffered, compressible response. A pool starts more workers on
+overlapping requests up to `ssrWorkers` (1–32 per handler). Each process has
+its own memory footprint. Start small and measure under representative load.
+Each worker receives a manifest once per build. A component error affects only
+its own request. Buffered jobs retry once if a worker disconnects.
+
+With `streaming: true`, successful GET pages can send HTML and Suspense fallbacks
+while async Server Components resolve. Put slow work inside a component under
+`Suspense`. Middleware, `Data`, the page function and head resolution run before
+the shell. Streaming responses are sent uncompressed to avoid buffering. After
+headers have been sent, a render failure closes the partial response. There is
+no retry of partially delivered HTML. Hydration uses the final Flight payload.
+Binary Flight rows that cannot round-trip through UTF-8 use Base64 automatically.
+Deploy the matching client bundle and server together.
+
+`onTiming` receives durations in milliseconds for `route`, `middleware`, `data`,
+`flight` and `html`. Route time includes middleware and Data. Flight and HTML
+overlap in streaming mode. Do not sum those samples. The callback never receives
+request data. The HTTP handler exposes a non-enumerable `request.signal` for
+cancellable I/O and `request.memo(key, load)` to share identical reads within
+one request. They are optional on manually constructed route contexts.
+
+### Public link prefetch
+
+Opt in at both ends only for side-effect-free public pages whose anonymous
+response is correct for every visitor.
+
+```tsx
+// In the destination page module
+export const prefetch = true;
+
+// In a component linking to that page
+<Link to="/catalog" prefetch="intent">Catalog</Link>
+```
+
+Pointer intent or focus can start an anonymous RSC request. The server requires
+the page export and skips unapproved pages before middleware and Data. Auth,
+cookies, redirects, failures and mismatched builds disable reuse. The client
+keeps one target for up to five seconds and starts at most four requests per
+five seconds. It decodes the response on navigation. Submit, refresh, cookie
+helper changes, storage events and page hide discard it. After custom mutations
+or account changes call `router.invalidatePrefetch?.()` or `router.refresh()`.
+Never opt in for personalized or protected content. Continue checking permissions
+in every route and API.
 
 ### Shared client chunks and build-time compression
 
